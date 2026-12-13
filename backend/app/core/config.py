@@ -18,6 +18,17 @@ class Settings(BaseSettings):
         "http://localhost:3002,http://localhost:3000,http://localhost:3003,http://localhost:5173"
     )
     SOLVER_TIME_LIMIT_SECONDS: int = 60
+    # ── Authentication policy ────────────────────────────────────────────
+    # Demo tokens / header-less admin access are for local demos only and are
+    # disabled by default. Set AUTH_ALLOW_DEMO_TOKENS=true to re-enable them.
+    AUTH_ALLOW_DEMO_TOKENS: bool = False
+    # Firebase ID tokens are only accepted when the project id is configured;
+    # signatures are verified against Google's published keys.
+    FIREBASE_PROJECT_ID: Optional[str] = None
+    FIREBASE_JWKS_URL: str = (
+        "https://www.googleapis.com/service_accounts/v1/jwk/"
+        "securetoken@system.gserviceaccount.com"
+    )
     AI_MODEL: str = "qwen3:1.7b"
     OPENAI_API_KEY: Optional[str] = None
     OPENAI_API_BASE: str = "http://localhost:11434/v1"

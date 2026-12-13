@@ -401,9 +401,12 @@ class TestLearningEngine:
 
 class TestKnowledgeIngestionAPI:
     @pytest.fixture
-    def client(self):
+    def client(self, monkeypatch):
+        from app.core.config import settings
         from app.main import app
 
+        # These API tests exercise the demo-token path explicitly.
+        monkeypatch.setattr(settings, "AUTH_ALLOW_DEMO_TOKENS", True)
         return TestClient(app)
 
     def test_health_check(self, client):

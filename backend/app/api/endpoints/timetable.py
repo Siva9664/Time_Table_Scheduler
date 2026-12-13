@@ -877,7 +877,7 @@ def get_timetable(
 def delete_timetable(
     id: str,
     db: Database = Depends(get_tenant_db),
-    current_user: dict = Depends(get_current_user),
+    current_user: dict = Depends(get_admin_user),
 ):
     result = db["timetables"].delete_one({"_id": _oid(id)})
     if result.deleted_count == 0:

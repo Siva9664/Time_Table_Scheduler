@@ -1,10 +1,13 @@
 name: CD Deployment Pipeline
 
+# Production deployment is gated on a successful CI run for the SAME commit:
+# a push to main triggers "CI Pipeline"; only when it concludes successfully
+# does this workflow start, and it checks out exactly the commit CI verified.
 on:
-  push:
+  workflow_run:
+    workflows: [ "CI Pipeline" ]
+    types: [ completed ]
     branches: [ main ]
-    tags:
-      - 'v*.*.*'
   workflow_dispatch:
     inputs:
       deploy_target:
@@ -17,17 +20,45 @@ on:
           - staging
 
 permissions:
-  contents: write
+  contents: read
   packages: write
+  actions: read
+
+concurrency:
+  group: cd-production
+  cancel-in-progress: false
+
+env:
+  # Commit verified by CI (workflow_run) or the dispatched ref.
+  DEPLOY_SHA: ${{ github.event.workflow_run.head_sha || github.sha }}
 
 jobs:
   build-and-package:
     name: Build & Package Production Artifacts
     runs-on: ubuntu-latest
+    if: >-
+      github.event_name == 'workflow_dispatch' ||
+      (github.event.workflow_run.conclusion == 'success' &&
+       github.event.workflow_run.event == 'push')
 
     steps:
+      - name: Require successful CI for this commit (manual dispatch)
+        if: github.event_name == 'workflow_dispatch'
+        env:
+          GH_TOKEN: ${{ github.token }}
+        run: |
+          conclusion=$(gh api \
+            "repos/${{ github.repository }}/actions/workflows/ci.yml/runs?head_sha=${DEPLOY_SHA}&status=completed" \
+            --jq '[.workflow_runs[] | select(.conclusion == "success")] | length')
+          if [ "${conclusion:-0}" -lt 1 ]; then
+            echo "::error::No successful CI run found for ${DEPLOY_SHA}; refusing to deploy."
+            exit 1
+          fi
+
       - name: Checkout Code
         uses: actions/checkout@v4
+        with:
+          ref: ${{ env.DEPLOY_SHA }}
 
       - name: Set up Node.js 18.x
         uses: actions/setup-node@v4
@@ -60,6 +91,8 @@ jobs:
     steps:
       - name: Checkout Code
         uses: actions/checkout@v4
+        with:
+          ref: ${{ env.DEPLOY_SHA }}
 
       - name: Set up Docker Buildx
         uses: docker/setup-buildx-action@v3
@@ -77,9 +110,8 @@ jobs:
         with:
           images: ghcr.io/${{ github.repository }}/backend
           tags: |
-            type=raw,value=latest,enable=${{ github.ref == 'refs/heads/main' }}
-            type=ref,event=tag
-            type=sha,format=short
+            type=raw,value=latest
+            type=raw,value=sha-${{ env.DEPLOY_SHA }}
 
       - name: Build and Push Backend Container
         uses: docker/build-push-action@v5
@@ -96,9 +128,8 @@ jobs:
         with:
           images: ghcr.io/${{ github.repository }}/frontend
           tags: |
-            type=raw,value=latest,enable=${{ github.ref == 'refs/heads/main' }}
-            type=ref,event=tag
-            type=sha,format=short
+            type=raw,value=latest
+            type=raw,value=sha-${{ env.DEPLOY_SHA }}
 
       - name: Build and Push Frontend Container
         uses: docker/build-push-action@v5
@@ -122,6 +153,8 @@ jobs:
       - name: Checkout Code
         if: env.VERCEL_TOKEN != ''
         uses: actions/checkout@v4
+        with:
+          ref: ${{ env.DEPLOY_SHA }}
 
       - name: Deploy to Vercel
         if: env.VERCEL_TOKEN != ''

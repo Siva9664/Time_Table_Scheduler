@@ -253,10 +253,83 @@ class TestSecurityDependencies:
         assert res["username"] == "principal"
 
     @pytest.mark.asyncio
-    async def test_mock_admin_token(self):
+    async def test_mock_admin_token(self, monkeypatch):
+        monkeypatch.setattr(settings, "AUTH_ALLOW_DEMO_TOKENS", True)
         mock_request = MagicMock()
         mock_request.headers.get.return_value = "Bearer mock-admin-token-12345"
         db = FakeDB()
         user = await get_current_user(request=mock_request, db=db)
         assert user["username"] == "admin"
         assert user["is_admin"] is True
+
+
+def _request_with(header):
+    req = MagicMock()
+    req.headers.get.return_value = header
+    return req
+
+
+class TestAuthenticationHardening:
+    """Regression tests for authentication bypasses (security audit)."""
+
+    @pytest.mark.asyncio
+    async def test_missing_header_is_rejected_by_default(self, monkeypatch):
+        monkeypatch.setattr(settings, "AUTH_ALLOW_DEMO_TOKENS", False)
+        with pytest.raises(HTTPException) as exc:
+            await get_current_user(request=_request_with(None), db=FakeDB())
+        assert exc.value.status_code == 401
+
+    @pytest.mark.asyncio
+    async def test_demo_tokens_rejected_by_default(self, monkeypatch):
+        monkeypatch.setattr(settings, "AUTH_ALLOW_DEMO_TOKENS", False)
+        for token in ("mock-admin-token-12345", "mock-faculty-token-54321"):
+            with pytest.raises(HTTPException) as exc:
+                await get_current_user(
+                    request=_request_with(f"Bearer {token}"), db=FakeDB()
+                )
+            assert exc.value.status_code == 401
+
+    @pytest.mark.asyncio
+    async def test_forged_backend_jwt_is_rejected(self, monkeypatch):
+        db = FakeDB()
+        db["users"].insert_one({"username": "admin", "is_admin": True})
+        forged = jwt.encode({"sub": "admin"}, "attacker-key", algorithm="HS256")
+        with pytest.raises(HTTPException) as exc:
+            await get_current_user(request=_request_with(f"Bearer {forged}"), db=db)
+        assert exc.value.status_code == 401
+
+    @pytest.mark.asyncio
+    async def test_valid_backend_jwt_is_accepted(self):
+        db = FakeDB()
+        db["users"].insert_one({"username": "admin", "is_admin": True})
+        token = jwt.encode(
+            {"sub": "admin"}, settings.SECRET_KEY, algorithm=settings.ALGORITHM
+        )
+        user = await get_current_user(request=_request_with(f"Bearer {token}"), db=db)
+        assert user["username"] == "admin"
+
+    @pytest.mark.asyncio
+    async def test_unsigned_firebase_token_is_rejected(self, monkeypatch):
+        monkeypatch.setattr(settings, "FIREBASE_PROJECT_ID", None)
+        forged = jwt.encode(
+            {
+                "iss": "https://securetoken.google.com/some-project",
+                "sub": "uid-1",
+                "email": "admin@evil.example",
+            },
+            "anything",
+            algorithm="HS256",
+        )
+        db = FakeDB()
+        with pytest.raises(HTTPException) as exc:
+            await get_current_user(request=_request_with(f"Bearer {forged}"), db=db)
+        assert exc.value.status_code == 401
+        assert db["users"].find_one({"email": "admin@evil.example"}) is None
+
+    @pytest.mark.asyncio
+    async def test_garbage_token_is_rejected(self):
+        with pytest.raises(HTTPException) as exc:
+            await get_current_user(
+                request=_request_with("Bearer not-a-jwt"), db=FakeDB()
+            )
+        assert exc.value.status_code == 401
