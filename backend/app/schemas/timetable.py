@@ -170,9 +170,24 @@ class SubjectResponse(SubjectBase):
 class FacultyBase(BaseModel):
     name: str
     email: EmailStr
-    department_id: Optional[str] = None
+    department_id: Optional[str] = None  # home department
     max_hours_per_week: int = 20
     unavailable_slots: List[Dict[str, Any]] = []
+    # ── Institution-wide (common / cross-department) faculty ──
+    allocation_mode: Optional[str] = None  # department | selected | common
+    eligible_department_ids: Optional[List[str]] = None
+    qualified_subject_codes: Optional[List[str]] = None
+    qualified_subject_ids: Optional[List[str]] = None
+    eligible_semesters: Optional[List[int]] = None
+    eligible_batch_ids: Optional[List[str]] = None
+    eligible_class_ids: Optional[List[str]] = None
+    can_teach_theory: Optional[bool] = None
+    can_teach_lab: Optional[bool] = None
+    max_hours_per_day: Optional[int] = None
+    max_consecutive_periods: Optional[int] = None
+    available_days: Optional[List[str]] = None
+    employment_type: Optional[str] = None  # full_time | part_time | visiting
+    is_active: Optional[bool] = None
 
 
 class FacultyCreate(FacultyBase):
@@ -185,6 +200,20 @@ class FacultyUpdate(BaseModel):
     department_id: Optional[str] = None
     max_hours_per_week: Optional[int] = None
     unavailable_slots: Optional[List[Dict[str, Any]]] = None
+    allocation_mode: Optional[str] = None
+    eligible_department_ids: Optional[List[str]] = None
+    qualified_subject_codes: Optional[List[str]] = None
+    qualified_subject_ids: Optional[List[str]] = None
+    eligible_semesters: Optional[List[int]] = None
+    eligible_batch_ids: Optional[List[str]] = None
+    eligible_class_ids: Optional[List[str]] = None
+    can_teach_theory: Optional[bool] = None
+    can_teach_lab: Optional[bool] = None
+    max_hours_per_day: Optional[int] = None
+    max_consecutive_periods: Optional[int] = None
+    available_days: Optional[List[str]] = None
+    employment_type: Optional[str] = None
+    is_active: Optional[bool] = None
 
 
 class FacultyResponse(FacultyBase):
@@ -216,6 +245,13 @@ class TimetableGenerateRequest(BaseModel):
     break2_duration_mins: int = 15
     break_times: Optional[List[Dict[str, str]]] = None
     constraints_text: Optional[str] = None
+    # ── Scheduling intelligence ──
+    term: Optional[str] = None  # explicit term label; default derives odd/even from semester
+    policy: Optional[Dict[str, Any]] = None  # see SchedulingPolicy
+    use_global_commitments: bool = True
+    base_timetable_id: Optional[str] = None  # incremental regeneration source
+    locked_sessions: Optional[List[Dict[str, Any]]] = None
+    time_limit_seconds: Optional[int] = None
 
 
 class TimetableResponse(BaseModel):
@@ -228,6 +264,50 @@ class TimetableResponse(BaseModel):
     solver_status: str
     solve_time_seconds: float
     created_at: datetime
+    status: str = "draft"
+    term_key: Optional[str] = None
+    version: int = 1
+    parent_id: Optional[str] = None
+    validation: Optional[Dict[str, Any]] = None
+    quality: Optional[Dict[str, Any]] = None
+    feasibility: Optional[Dict[str, Any]] = None
+    requires_review: Optional[List[Dict[str, Any]]] = None
+    published_at: Optional[datetime] = None
 
     class Config:
         from_attributes = True
+
+
+class CombinedGroupBase(BaseModel):
+    name: str
+    subject_ids: List[str]  # class-mapped subject records taught together
+    approved: bool = False
+    notes: Optional[str] = None
+
+
+class CombinedGroupResponse(CombinedGroupBase):
+    id: str
+    created_at: datetime
+
+
+class SubstitutionSuggestRequest(BaseModel):
+    faculty_id: str
+    date: Optional[str] = None  # YYYY-MM-DD
+    day: Optional[str] = None
+    start_min: Optional[int] = None
+    end_min: Optional[int] = None
+    term_key: Optional[str] = None
+
+
+class SubstitutionCreate(BaseModel):
+    timetable_id: str
+    absent_faculty_id: str
+    substitute_faculty_id: str
+    date: str
+    start_min: int
+    end_min: int
+    subject_id: Optional[str] = None
+    session_id: Optional[str] = None
+    class_ids: Optional[List[str]] = None
+    day: Optional[str] = None
+    reason: Optional[str] = None

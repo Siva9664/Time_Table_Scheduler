@@ -1,3 +1,4 @@
+import logging
 from datetime import datetime
 from typing import Any, Dict, List, Optional
 
@@ -23,9 +24,62 @@ from ...services.ai_parser import AIConstraintParser
 from ...services.document_analysis import analyze_academic_documents
 from ...services.document_constraints import (
     build_constraint_text_from_documents, extract_document_text)
-from ...services.scheduler import TimetableScheduler
+from ...services.generation_service import GenerationError, run_generation
 
 router = APIRouter(redirect_slashes=False)
+logger = logging.getLogger(__name__)
+
+ALLOCATION_MODES = {"department", "selected", "common"}
+EMPLOYMENT_TYPES = {"full_time", "part_time", "visiting"}
+
+
+def _validate_faculty_policy_fields(payload: dict) -> None:
+    mode = payload.get("allocation_mode")
+    if mode is not None and mode not in ALLOCATION_MODES:
+        raise HTTPException(
+            status_code=400,
+            detail="allocation_mode must be department, selected or common",
+        )
+    emp = payload.get("employment_type")
+    if emp is not None and emp not in EMPLOYMENT_TYPES:
+        raise HTTPException(
+            status_code=400,
+            detail="employment_type must be full_time, part_time or visiting",
+        )
+    for key in ("max_hours_per_day", "max_consecutive_periods"):
+        if payload.get(key) is not None and int(payload[key]) < 0:
+            raise HTTPException(status_code=400, detail=f"{key} must be non-negative")
+    if payload.get("qualified_subject_codes") is not None:
+        payload["qualified_subject_codes"] = sorted(
+            {str(c).strip().upper() for c in payload["qualified_subject_codes"] if str(c).strip()}
+        )
+
+
+def _flag_published_for_review(db: Database, reason: str, match) -> int:
+    """Mark published/draft timetables affected by a data change as requiring
+    review instead of silently leaving them inconsistent."""
+    flagged = 0
+    for tt in db["timetables"].find({"status": {"$in": ["published", "draft", None]}}):
+        hit = False
+        for cls in (tt.get("schedule_data") or {}).values():
+            if not isinstance(cls, dict):
+                continue
+            if match(cls, None):
+                hit = True
+                break
+            for slots in (cls.get("timetable") or {}).values():
+                if any(isinstance(sl, dict) and match(cls, sl) for sl in slots or []):
+                    hit = True
+                    break
+            if hit:
+                break
+        if hit:
+            db["timetables"].update_one(
+                {"_id": tt["_id"]},
+                {"$push": {"requires_review": {"reason": reason, "at": datetime.utcnow()}}},
+            )
+            flagged += 1
+    return flagged
 
 # ── helpers ──────────────────────────────────────────────────────────────────
 
@@ -262,6 +316,12 @@ def update_room(
     result = db["rooms"].update_one({"_id": _oid(id)}, {"$set": update_data})
     if result.matched_count == 0:
         raise HTTPException(status_code=404, detail="Not found")
+    if {"capacity", "room_type"} & set(update_data):
+        _flag_published_for_review(
+            db,
+            f"Room {id} changed: {', '.join(sorted(update_data))}",
+            lambda cls, sl: bool(sl) and str(sl.get("room_id")) == id,
+        )
     return _enrich_room(db["rooms"].find_one({"_id": _oid(id)}), db)
 
 
@@ -276,6 +336,16 @@ def delete_room(
             status_code=400,
             detail="Cannot delete Room: It is assigned to one or more classes.",
         )
+    for tt in db["timetables"].find({"status": "published"}):
+        for cls in (tt.get("schedule_data") or {}).values():
+            if not isinstance(cls, dict):
+                continue
+            for slots in (cls.get("timetable") or {}).values():
+                if any(isinstance(sl, dict) and str(sl.get("room_id")) == id for sl in slots or []):
+                    raise HTTPException(
+                        status_code=409,
+                        detail=f"Cannot delete Room: it is used by published timetable '{tt.get('name', '')}'.",
+                    )
     result = db["rooms"].delete_one({"_id": _oid(id)})
     if result.deleted_count == 0:
         raise HTTPException(status_code=404, detail="Not found")
@@ -309,6 +379,13 @@ def delete_class(
     db: Database = Depends(get_tenant_db),
     current_user: dict = Depends(get_admin_user),
 ):
+    mapped = db["subjects"].count_documents({"class_id": id})
+    if mapped:
+        raise HTTPException(
+            status_code=409,
+            detail=f"Cannot delete class: {mapped} subject mapping(s) belong to it. "
+            "Remove those mappings first so no orphaned subjects remain.",
+        )
     result = db["classes"].delete_one({"_id": _oid(id)})
     if result.deleted_count == 0:
         raise HTTPException(status_code=404, detail="Not found")
@@ -441,6 +518,13 @@ def update_subject(
         db["subjects"].update_many(
             {"source_subject_id": id}, {"$set": propagate_fields}
         )
+    if {"hours_per_week", "credits", "requires_lab", "faculty_id", "class_id"} & set(update_data):
+        affected = {id} | {str(d["_id"]) for d in db["subjects"].find({"source_subject_id": id}, {"_id": 1})}
+        _flag_published_for_review(
+            db,
+            f"Subject {id} changed: {', '.join(sorted(update_data))}",
+            lambda cls, sl: bool(sl) and str(sl.get("subject_id")) in affected,
+        )
 
     return _enrich_subject(db["subjects"].find_one({"_id": _oid(id)}), db)
 
@@ -522,6 +606,12 @@ def delete_subject(
     db: Database = Depends(get_tenant_db),
     current_user: dict = Depends(get_admin_user),
 ):
+    affected = {id} | {str(d["_id"]) for d in db["subjects"].find({"source_subject_id": id}, {"_id": 1})}
+    _flag_published_for_review(
+        db,
+        f"Subject {id} deleted",
+        lambda cls, sl: bool(sl) and str(sl.get("subject_id")) in affected,
+    )
     # Delete all cloned mappings referencing this subject
     db["subjects"].delete_many({"source_subject_id": id})
     result = db["subjects"].delete_one({"_id": _oid(id)})
@@ -567,6 +657,8 @@ def create_faculty(
         payload["unavailable_slots"] = us
     except ValueError as e:
         raise HTTPException(status_code=400, detail=f"Invalid faculty data: {e}")
+    _validate_faculty_policy_fields(payload)
+    payload = {k: v for k, v in payload.items() if v is not None}
 
     doc = {**payload, "created_at": datetime.utcnow()}
     result = db["faculty"].insert_one(doc)
@@ -589,6 +681,31 @@ def delete_faculty(
     db: Database = Depends(get_tenant_db),
     current_user: dict = Depends(get_admin_user),
 ):
+    mapped = db["subjects"].count_documents({"faculty_id": {"$in": [id, _oid(id)]}})
+    if mapped:
+        raise HTTPException(
+            status_code=409,
+            detail=f"Cannot delete faculty: {mapped} subject mapping(s) still assign them. "
+            "Reassign those subjects first (or mark the faculty inactive).",
+        )
+    in_use = [
+        tt.get("name", "")
+        for tt in db["timetables"].find({"status": "published"})
+        if any(
+            isinstance(sl, dict) and str(sl.get("faculty_id")) == id
+            for cls in (tt.get("schedule_data") or {}).values()
+            if isinstance(cls, dict)
+            for slots in (cls.get("timetable") or {}).values()
+            for sl in slots or []
+        )
+    ]
+    if in_use:
+        raise HTTPException(
+            status_code=409,
+            detail="Cannot delete faculty: they teach in published timetable(s) "
+            + ", ".join(in_use)
+            + ". Regenerate or archive those timetables first, or mark the faculty inactive.",
+        )
     result = db["faculty"].delete_one({"_id": _oid(id)})
     if result.deleted_count == 0:
         raise HTTPException(status_code=404, detail="Not found")
@@ -640,9 +757,22 @@ def update_faculty(
                         detail=f"unavailable_slots.{k} must be a string",
                     )
 
+    _validate_faculty_policy_fields(update_data)
     result = db["faculty"].update_one({"_id": _oid(id)}, {"$set": update_data})
     if result.matched_count == 0:
         raise HTTPException(status_code=404, detail="Not found")
+    scheduling_fields = {
+        "max_hours_per_week", "unavailable_slots", "available_days", "max_hours_per_day",
+        "max_consecutive_periods", "allocation_mode", "eligible_department_ids",
+        "qualified_subject_codes", "qualified_subject_ids", "is_active",
+    }
+    changed = sorted(scheduling_fields & set(update_data))
+    if changed:
+        _flag_published_for_review(
+            db,
+            f"Faculty {id} changed: {', '.join(changed)}",
+            lambda cls, sl: bool(sl) and str(sl.get("faculty_id")) == id,
+        )
     return faculty_helper(db["faculty"].find_one({"_id": _oid(id)}))
 
 
@@ -781,14 +911,7 @@ def generate_timetable(
                 "warnings": parse_result.get("warnings", []),
                 "unrecognized": parse_result.get("unrecognized", []),
             }
-            if custom_constraints:
-                print(
-                    f"Parsed {len(custom_constraints)} constraints: {custom_constraints}"
-                )
-            else:
-                print(
-                    "Warning: no constraints parsed — proceeding without custom constraints"
-                )
+            logger.info("Parsed %d custom constraints", len(custom_constraints))
         except HTTPException:
             raise
         except Exception as e:
@@ -796,61 +919,18 @@ def generate_timetable(
                 status_code=400, detail=f"AI constraint parsing failed: {e}"
             )
 
-    scheduler = TimetableScheduler(
-        db=db,
-        working_days=request.working_days,
-        periods_per_day=request.periods_per_day,
-        time_limit_seconds=settings.SOLVER_TIME_LIMIT_SECONDS,
-        custom_constraints=custom_constraints,
-    )
-    result = scheduler.generate_schedule(
-        department_ids=request.department_ids,
-        batch_ids=request.batch_ids,
-        class_ids=request.class_ids,
-        faculty_ids=request.faculty_ids,
-    )
-    if result["status"] == "ERROR":
-        raise HTTPException(status_code=400, detail=result.get("message", "Failed"))
-    if result["status"] in ["INFEASIBLE", "MODEL_INVALID"]:
-        raise HTTPException(
-            status_code=400,
-            detail=f"Could not find valid timetable. Status: {result['status']}",
+    try:
+        doc = run_generation(
+            db,
+            request,
+            custom_constraints,
+            parse_diagnostics,
+            settings.SOLVER_TIME_LIMIT_SECONDS,
+            user=current_user.get("username"),
         )
-
-    doc = {
-        "name": request.name,
-        "academic_year": request.academic_year,
-        "semester": request.semester,
-        "schedule_data": result["schedule"],
-        "constraints_used": {
-            "working_days": request.working_days,
-            "periods_per_day": result.get(
-                "effective_periods_per_day", request.periods_per_day
-            ),
-            "requested_periods_per_day": request.periods_per_day,
-            "department_ids": request.department_ids,
-            "start_time": request.start_time,
-            "end_time": request.end_time,
-            "period_duration_mins": request.period_duration_mins,
-            "break_after_period": request.break_after_period,
-            "break_duration_mins": request.break_duration_mins,
-            "lunch_after_period": request.lunch_after_period,
-            "lunch_duration_mins": request.lunch_duration_mins,
-            "break2_after_period": request.break2_after_period,
-            "break2_duration_mins": request.break2_duration_mins,
-            "constraints_text": request.constraints_text,
-            "custom_constraints": custom_constraints,
-            "parse_diagnostics": parse_diagnostics,
-            "auto_adjustments": result.get("auto_adjustments", []),
-            "constraint_warnings": result.get("constraint_warnings", []),
-            "substitutes": result.get("substitutes", {}),
-        },
-        "solver_status": result["status"],
-        "solve_time_seconds": result["solve_time"],
-        "created_at": datetime.utcnow(),
-    }
-    ins = db["timetables"].insert_one(doc)
-    return timetable_helper(db["timetables"].find_one({"_id": ins.inserted_id}))
+    except GenerationError as exc:
+        raise HTTPException(status_code=exc.status_code, detail=exc.detail)
+    return timetable_helper(doc)
 
 
 @router.get("/timetables", response_model=List[TimetableResponse])
@@ -879,6 +959,13 @@ def delete_timetable(
     db: Database = Depends(get_tenant_db),
     current_user: dict = Depends(get_admin_user),
 ):
+    doc = db["timetables"].find_one({"_id": _oid(id)}, {"status": 1})
+    if doc and doc.get("status") == "published":
+        raise HTTPException(
+            status_code=409,
+            detail="A published timetable is a live commitment and cannot be deleted. "
+            "Publish a replacement or archive it first.",
+        )
     result = db["timetables"].delete_one({"_id": _oid(id)})
     if result.deleted_count == 0:
         raise HTTPException(status_code=404, detail="Not found")

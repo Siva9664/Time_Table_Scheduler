@@ -118,7 +118,58 @@ export const timetableAPI = {
   },
   getAll: () => api.get('/timetables'),
   getById: (id) => api.get(`/timetables/${id}`),
-  delete: (id) => api.delete(`/timetables/${id}`)
+  delete: (id) => api.delete(`/timetables/${id}`),
+  feasibility: (data) => api.post('/feasibility', data),
+  validate: (id) => api.post(`/timetables/${id}/validate`),
+  quality: (id) => api.get(`/timetables/${id}/quality`),
+  publish: (id) => api.post(`/timetables/${id}/publish`),
+  archive: (id) => api.post(`/timetables/${id}/archive`),
+  restore: (id) => api.post(`/timetables/${id}/restore`),
+  history: (id) => api.get(`/timetables/${id}/history`),
+  compare: (id, otherId) => api.get(`/timetables/${id}/compare/${otherId}`),
+  policy: () => api.get('/scheduling/policy'),
+};
+
+export const combinedGroupAPI = {
+  getAll: () => api.get('/combined-groups'),
+  create: (data) => api.post('/combined-groups', data),
+  update: (id, data) => api.put(`/combined-groups/${id}`, data),
+  delete: (id) => api.delete(`/combined-groups/${id}`),
+};
+
+export const substitutionAPI = {
+  suggest: (data) => api.post('/substitutions/suggest', data),
+  list: (date) => api.get('/substitutions', { params: date ? { date } : {} }),
+  create: (data) => api.post('/substitutions', data),
+  approve: (id) => api.post(`/substitutions/${id}/approve`),
+  reject: (id) => api.post(`/substitutions/${id}/reject`),
+};
+
+export const analyticsAPI = {
+  facultyMatrix: (params = {}) => api.get('/analytics/faculty-matrix', { params }),
+  roomUtilisation: (params = {}) => api.get('/analytics/room-utilisation', { params }),
+  dataCompleteness: () => api.get('/analytics/data-completeness'),
+};
+
+/**
+ * Human-readable message from an API error. FastAPI `detail` may be a
+ * string, a structured object ({message, feasibility, validation}) or a
+ * list of validation errors.
+ */
+export const errorMessage = (error, fallback = 'Request failed') => {
+  const detail = error?.response?.data?.detail;
+  if (!detail) return error?.message || fallback;
+  if (typeof detail === 'string') return detail;
+  if (Array.isArray(detail)) {
+    return detail.map((d) => d?.msg || JSON.stringify(d)).join('; ');
+  }
+  if (typeof detail === 'object') return detail.message || fallback;
+  return fallback;
+};
+
+export const errorDetail = (error) => {
+  const detail = error?.response?.data?.detail;
+  return detail && typeof detail === 'object' && !Array.isArray(detail) ? detail : null;
 };
 
 export const ingestionAPI = {

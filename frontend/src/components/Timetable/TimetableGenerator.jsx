@@ -1,7 +1,7 @@
 import React, { useRef, useState } from 'react';
 import { useForm } from 'react-hook-form';
 import { FileText, Loader2, Upload, X } from 'lucide-react';
-import { timetableAPI } from '../../services/api';
+import { timetableAPI, errorMessage } from '../../services/api';
 import { useToast } from '../../context/ToastContext';
 
 // ── Small helper components ────────────────────────────────────────────────────
@@ -132,7 +132,7 @@ export default function TimetableGenerator() {
       const count = response.data?.custom_constraints?.length || 0;
       showToast(`${count || 'Some'} constraints generated from uploaded files.`, 'success');
     } catch (error) {
-      showToast(error.response?.data?.detail || 'Failed to read timetable files', 'error');
+      showToast(errorMessage(error, 'Failed to read timetable files'), 'error');
     } finally {
       setExtractingFiles(false);
     }
@@ -165,7 +165,7 @@ export default function TimetableGenerator() {
       setResult(response.data);
       showToast('Timetable generated successfully!', 'success');
     } catch (error) {
-      showToast(error.response?.data?.detail || 'Failed to generate timetable', 'error');
+      showToast(errorMessage(error, 'Failed to generate timetable'), 'error');
     } finally {
       setGenerating(false);
     }

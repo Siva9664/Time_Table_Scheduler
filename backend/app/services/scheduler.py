@@ -7,6 +7,10 @@ from bson import ObjectId
 from ortools.sat.python import cp_model
 from pymongo.database import Database
 
+from .academic_policy import SchedulingPolicy, required_weekly_hours
+from .faculty_eligibility import EligibilityIndex
+from .resource_calendar import ResourceCalendar, build_calendar
+
 # Credit → contact hours/week mapping (industry standard for Indian universities)
 CREDITS_TO_HOURS: Dict[int, int] = {1: 1, 2: 2, 3: 3, 4: 4, 5: 5, 6: 6}
 
@@ -38,6 +42,14 @@ class TimetableScheduler:
         periods_per_day: int,
         time_limit_seconds: int = 60,
         custom_constraints: List[Dict[str, Any]] = None,
+        policy: Optional[SchedulingPolicy] = None,
+        term_key: Optional[str] = None,
+        base_schedule: Optional[Dict[str, Any]] = None,
+        locked_sessions: Optional[List[Dict[str, Any]]] = None,
+        exclude_timetable_ids: Optional[List[str]] = None,
+        use_global_commitments: bool = True,
+        num_search_workers: int = 8,
+        random_seed: Optional[int] = None,
     ):
         self.db = db
         self.working_days = working_days
@@ -45,6 +57,24 @@ class TimetableScheduler:
         self.time_limit_seconds = time_limit_seconds
         self.custom_constraints = custom_constraints or []
         self.num_days = len(working_days)
+        self.policy = policy or SchedulingPolicy()
+        self.term_key = term_key
+        self.base_schedule = base_schedule or {}
+        self.locked_sessions = locked_sessions or []
+        self.exclude_timetable_ids = exclude_timetable_ids or []
+        self.use_global_commitments = use_global_commitments
+        self.num_search_workers = num_search_workers
+        self.random_seed = random_seed
+        self.calendar = ResourceCalendar()
+        self.eligibility: Optional[EligibilityIndex] = None
+        # Combined teaching: subject_id -> group dict; leader subject per group
+        self.combined_groups: List[Dict[str, Any]] = []
+        self.group_of_subject: Dict[str, Dict[str, Any]] = {}
+        self.combined_group_errors: List[str] = []
+        self.auto_assigned_ids: set = set()
+        self.blocked_by_commitments: List[str] = []
+        self.faculty_vars_total: Dict[str, list] = {}
+        self.stability_terms = []
 
         # Caches
         self.departments = []
@@ -176,7 +206,10 @@ class TimetableScheduler:
             self.subjects = []
         self.subject_by_id = {self._id_str(s.id): s for s in self.subjects}
 
-        # Faculty
+        # Faculty: one institution-wide identity per person. All faculty are
+        # loaded (not only the selected departments') so that common and
+        # cross-department faculty can be considered — eligibility is decided
+        # explicitly by EligibilityIndex, never by department membership alone.
         assigned_faculty_ids = {
             self._id_str(s.faculty_id) for s in self.subjects if s.faculty_id
         }
@@ -184,28 +217,24 @@ class TimetableScheduler:
             all_ids = set(faculty_ids) | assigned_faculty_ids
             oids = [ObjectId(f) for f in all_ids if ObjectId.is_valid(f)]
             fac_query = {"_id": {"$in": oids}}
-        elif dept_ids_str:
-            fac_query = (
-                {
-                    "$or": [
-                        {"department_id": {"$in": dept_ids_str}},
-                        {
-                            "_id": {
-                                "$in": [
-                                    ObjectId(f)
-                                    for f in assigned_faculty_ids
-                                    if ObjectId.is_valid(f)
-                                ]
-                            }
-                        },
-                    ]
-                }
-                if assigned_faculty_ids
-                else {"department_id": {"$in": dept_ids_str}}
-            )
         else:
             fac_query = {}
         self.faculty = [self._wrap(d) for d in self.db["faculty"].find(fac_query)]
+        self.faculty_by_id = {self._id_str(f.id): f for f in self.faculty}
+
+        # Verified mappings across the whole institution feed qualification.
+        try:
+            mapped_subjects = list(
+                self.db["subjects"].find(
+                    {"faculty_id": {"$nin": [None, ""]}},
+                    {"faculty_id": 1, "code": 1, "source_subject_id": 1},
+                )
+            )
+        except Exception:
+            mapped_subjects = [s._doc for s in self.subjects if s.faculty_id]
+        self.eligibility = EligibilityIndex(
+            [f._doc for f in self.faculty], mapped_subjects
+        )
 
         # Legacy assignment support is disabled.
 
@@ -239,6 +268,21 @@ class TimetableScheduler:
                         f"to accommodate specific_time_slot constraints."
                     )
 
+        self._load_combined_groups()
+
+        if self.use_global_commitments:
+            try:
+                self.calendar = build_calendar(
+                    self.db,
+                    self.term_key,
+                    exclude_class_ids=loaded_class_ids,
+                    exclude_timetable_ids=self.exclude_timetable_ids,
+                    source=self.policy.commitment_source,
+                )
+            except Exception:
+                logger.exception("Could not load global commitments")
+                self.calendar = ResourceCalendar()
+
         summary = {
             "departments": len(self.departments),
             "batches": len(self.batches),
@@ -249,6 +293,107 @@ class TimetableScheduler:
         }
         logger.info(f"Data Loaded: {summary}")
         return summary
+
+    # ── Combined classes ─────────────────────────────────────────────────
+
+    def _load_combined_groups(self):
+        """Load APPROVED combined-teaching groups touching the loaded subjects.
+
+        A combined group is one teaching event attended by several classes.
+        It is never inferred from names/codes; it must be explicitly approved.
+        """
+        self.combined_groups = []
+        self.group_of_subject = {}
+        self.combined_group_errors = []
+        if not self.subjects:
+            return
+        loaded = set(self.subject_by_id.keys())
+        try:
+            docs = list(self.db["combined_groups"].find({}))
+        except Exception:
+            docs = []
+        for doc in docs:
+            members = [self._id_str(m) for m in doc.get("subject_ids") or []]
+            if not members or not (set(members) & loaded):
+                continue
+            name = doc.get("name") or self._id_str(doc.get("_id"))
+            if doc.get("approved") is not True:
+                self.combined_group_errors.append(
+                    f"Combined group '{name}' is not approved; its classes are scheduled separately."
+                )
+                continue
+            missing = [m for m in members if m not in loaded]
+            if missing:
+                self.combined_group_errors.append(
+                    f"Combined group '{name}' includes classes outside this generation scope; "
+                    f"include all of its classes to schedule it as one lecture."
+                )
+                continue
+            subs = [self.subject_by_id[m] for m in members]
+            problems = []
+            class_ids = [self._id_str(s.class_id) for s in subs]
+            if len(set(class_ids)) != len(class_ids):
+                problems.append("two members belong to the same class")
+            fac_ids = {self._id_str(s.faculty_id) for s in subs if s.faculty_id}
+            if len(fac_ids) > 1:
+                problems.append("members are assigned to different faculty")
+            if len({self._effective_hours(s) for s in subs}) > 1:
+                problems.append("members require different weekly hours")
+            if len({bool(s.requires_lab) for s in subs}) > 1:
+                problems.append("members mix theory and lab sessions")
+            if any(m in self.group_of_subject for m in members):
+                problems.append("a member already belongs to another combined group")
+            if problems:
+                self.combined_group_errors.append(
+                    f"Combined group '{name}' is invalid: " + "; ".join(problems) + "."
+                )
+                continue
+            if len(fac_ids) == 1:
+                fid = next(iter(fac_ids))
+                for sub in subs:
+                    if not sub.faculty_id:
+                        sub._doc["faculty_id"] = fid
+            group = {
+                "id": self._id_str(doc.get("_id")),
+                "name": name,
+                "members": members,
+                "leader": members[0],
+            }
+            self.combined_groups.append(group)
+            for m in members:
+                self.group_of_subject[m] = group
+
+    def _group_student_count(self, subject: _Obj) -> int:
+        group = self.group_of_subject.get(self._id_str(subject.id))
+        members = group["members"] if group else [self._id_str(subject.id)]
+        total = 0
+        for m in members:
+            sub = self.subject_by_id.get(m)
+            cls = self.class_map.get(self._id_str(sub.class_id)) if sub else None
+            try:
+                total += int(cls.student_count or 0) if cls else 0
+            except (TypeError, ValueError):
+                pass
+        return total
+
+    def _is_group_follower(self, subject: _Obj) -> bool:
+        group = self.group_of_subject.get(self._id_str(subject.id))
+        return bool(group and group["leader"] != self._id_str(subject.id))
+
+    def _faculty_max_hours(self, faculty: _Obj) -> int:
+        raw = faculty.max_hours_per_week
+        try:
+            if raw is not None:
+                return max(0, int(raw))
+        except (TypeError, ValueError):
+            pass
+        return self.policy.default_faculty_max_hours_per_week
+
+    def _faculty_day_blocked(self, faculty: _Obj, day_name: str) -> bool:
+        days = faculty.available_days
+        if isinstance(days, list) and days:
+            return day_name.lower() not in {str(d).lower() for d in days}
+        return False
 
     def _room_label(self, room: Optional[_Obj]) -> Optional[str]:
         if not room:
@@ -309,12 +454,8 @@ class TimetableScheduler:
             return []
 
         class_obj = self.class_map.get(self._id_str(subject.class_id))
-        student_count = 0
-        if class_obj:
-            try:
-                student_count = int(class_obj.student_count or 0)
-            except (TypeError, ValueError):
-                student_count = 0
+        # Combined lectures need a room for ALL participating students.
+        student_count = self._group_student_count(subject)
 
         default_room_id = self._id_str(class_obj.room_id) if class_obj else ""
         default_room = self.room_by_id.get(default_room_id)
@@ -332,7 +473,11 @@ class TimetableScheduler:
                 continue
             viable.append(room)
 
-        if subject.requires_lab and not viable:
+        if (
+            subject.requires_lab
+            and not viable
+            and self.policy.allow_lab_in_non_lab_room
+        ):
             viable = [
                 room
                 for room in self.rooms
@@ -342,10 +487,16 @@ class TimetableScheduler:
             ]
             if viable:
                 self._constraint_error(
-                    f"Room warning: no lab room fits '{subject.name}', using any available room as fallback."
+                    f"Room policy: no lab room fits '{subject.name}'; using a non-lab room "
+                    f"because allow_lab_in_non_lab_room is enabled."
                 )
 
-        if default_room and default_room not in viable and not subject.requires_lab:
+        if (
+            default_room
+            and default_room not in viable
+            and not subject.requires_lab
+            and subject.id not in self.group_of_subject
+        ):
             capacity = self._room_capacity(default_room)
             if self._room_type(default_room) != "lab" and (
                 capacity is None or not student_count or capacity >= student_count
@@ -476,11 +627,7 @@ class TimetableScheduler:
         """Return hours/week for a subject: adjusted > explicit > credits mapping."""
         if subject.id in self._adjusted_hours:
             return self._adjusted_hours[subject.id]
-        raw = subject.hours_per_week
-        if raw is not None and int(raw) > 0:
-            return int(raw)
-        credits = int(subject.credits or 3)
-        return CREDITS_TO_HOURS.get(credits, credits)
+        return required_weekly_hours(subject._doc)
 
     def _credit_value(self, subject: _Obj) -> int:
         try:
@@ -917,7 +1064,15 @@ class TimetableScheduler:
         )
 
     def create_variables(self):
-        """Creates boolean variables: X[subject, day, period]"""
+        """Creates boolean variables: X[subject, day, period].
+
+        * A variable is only created where the subject's faculty is available:
+          not in an unavailable slot, on an allowed day, and NOT already
+          committed elsewhere in the institution (global resource calendar,
+          compared on real time intervals).
+        * Members of an approved combined group share ONE variable per slot
+          (one teaching event, one faculty booking, one room booking).
+        """
         logger.info("Step 2/5: Creating decision variables...")
 
         class_timings = {
@@ -935,30 +1090,73 @@ class TimetableScheduler:
             for r in self.rooms
         }
         self.vars_by_subject = {}
+        self.slot_interval = {}  # var_name -> (start, end)
+        blocked_notes = set()
+
+        def member_period(member, start, end):
+            cid = self._id_str(member.class_id)
+            for q, (ms, me) in enumerate(class_timings.get(cid, [])):
+                if ms == start and me == end:
+                    return q
+            return None
 
         for subject in self.subjects:
+            if self._is_group_follower(subject):
+                continue  # created together with the group leader
+            group = self.group_of_subject.get(self._id_str(subject.id))
+            members = (
+                [self.subject_by_id[m] for m in group["members"]] if group else [subject]
+            )
             subject_faculty_id = self._id_str(subject.faculty_id)
             subject_class_id = self._id_str(subject.class_id)
-            if subject_class_id in self.class_map:
-                cls = self.class_map[subject_class_id]
-                c_intervals = class_timings.get(self._id_str(cls.id), [])
-            else:
-                c_intervals = []
+            c_intervals = class_timings.get(subject_class_id, [])
+            faculty = faculty_map.get(subject_faculty_id)
+            candidate_rooms = self._candidate_rooms_for_subject(subject)
 
             for day in range(self.num_days):
+                day_name = self.working_days[day]
+                if faculty and self._faculty_day_blocked(faculty, day_name):
+                    continue
                 for period in range(self.periods_per_day):
                     if period >= len(c_intervals):
                         continue
                     start, end = c_intervals[period]
-                    faculty = faculty_map.get(subject_faculty_id)
                     if faculty and self._is_faculty_unavailable(
-                        faculty, day, self.working_days[day], period, start, end
+                        faculty, day, day_name, period, start, end
                     ):
+                        continue
+                    if subject_faculty_id:
+                        clashes = self.calendar.faculty_conflicts(
+                            subject_faculty_id, day_name, start, end
+                        )
+                        if clashes:
+                            c0 = clashes[0]
+                            blocked_notes.add(
+                                f"{faculty.name if faculty else subject_faculty_id} is already teaching "
+                                f"{c0.subject} for {c0.class_name} on {day_name} "
+                                f"{self._format_time_range(c0.start, c0.end)}"
+                            )
+                            continue
+
+                    # Combined group: every member class must share this exact interval.
+                    member_periods = []
+                    ok = True
+                    for member in members:
+                        q = member_period(member, start, end) if group else period
+                        if q is None:
+                            ok = False
+                            break
+                        member_periods.append((member, q))
+                    if not ok:
                         continue
 
                     var_name = f"s{subject.id}_d{day}_p{period}"
                     var = self.model.NewBoolVar(var_name)
-                    self.variables[var_name] = var
+                    for member, q in member_periods:
+                        key = f"s{member.id}_d{day}_p{q}"
+                        self.variables[key] = var
+                        self.slot_interval[key] = (start, end)
+                        self.vars_by_subject.setdefault(member.id, []).append(var)
 
                     entry = {
                         "start": start,
@@ -970,14 +1168,16 @@ class TimetableScheduler:
                     if subject_faculty_id in self.vars_by_faculty:
                         self.vars_by_faculty[subject_faculty_id][day].append(entry)
 
-                    self.vars_by_subject.setdefault(subject.id, []).append(var)
-
                     room_vars = []
-                    for room in self._candidate_rooms_for_subject(subject):
+                    for room in candidate_rooms:
                         room_id = self._id_str(room.id)
-                        room_var_name = f"s{subject.id}_d{day}_p{period}_r{room.id}"
-                        room_var = self.model.NewBoolVar(room_var_name)
-                        self.room_variables[room_var_name] = room_var
+                        if self.calendar.room_conflicts(room_id, day_name, start, end):
+                            continue
+                        room_var = self.model.NewBoolVar(
+                            f"s{subject.id}_d{day}_p{period}_r{room.id}"
+                        )
+                        for member, q in member_periods:
+                            self.room_variables[f"s{member.id}_d{day}_p{q}_r{room.id}"] = room_var
                         room_vars.append(room_var)
                         self.model.Add(room_var <= var)
                         if room_id in self.vars_by_room:
@@ -993,7 +1193,11 @@ class TimetableScheduler:
                             )
                     if room_vars:
                         self.model.Add(sum(room_vars) == var)
+                    elif candidate_rooms:
+                        # Every suitable room is already committed at this time.
+                        self.model.Add(var == 0)
 
+        self.blocked_by_commitments = sorted(blocked_notes)
         logger.info(
             f"Total decision variables created: {len(self.variables)} subject slots, "
             f"{len(self.room_variables)} room assignments"
@@ -1040,23 +1244,41 @@ class TimetableScheduler:
         self.specific_constrained_slots = specific_constrained_slots
         self.specific_preference_slots = specific_preference_slots
 
-        self._credit_extra_capacities = self._compute_credit_extra_capacities()
+        self._credit_extra_capacities = (
+            self._compute_credit_extra_capacities()
+            if self.policy.fill_free_periods
+            else {}
+        )
         self.shortage_vars = []
-        # 1. Subject Requirements: credits define target hours; theory subjects
-        # may use bounded credit-based extra periods to fill free slots.
+        self.unschedulable_subjects = []
+        # 1. Subject Requirements: required contact hours are HARD unless the
+        # institution explicitly allows partial schedules. Theory subjects may
+        # use bounded credit-based extra periods to fill free slots (policy).
+        max_shortage = 100 if self.policy.allow_partial_schedule else 0
         for subject in self.subjects:
+            if self._is_group_follower(subject):
+                continue  # shares the leader's variables
             all_sub_vars = self.vars_by_subject.get(subject.id, [])
-            if all_sub_vars:
-                scheduled = sum(all_sub_vars)
-                target_hours = self._effective_hours(subject)
-                shortage = self.model.NewIntVar(0, 100, f"shortage_s{subject.id}")
-                self.shortage_vars.append(shortage)
-                if subject.requires_lab:
-                    self.model.Add(scheduled + shortage == target_hours)
-                else:
-                    extra_capacity = self._credit_extra_capacity(subject)
-                    self.model.Add(scheduled + shortage >= target_hours)
-                    self.model.Add(scheduled <= target_hours + extra_capacity)
+            target_hours = self._effective_hours(subject)
+            if not all_sub_vars:
+                if target_hours > 0:
+                    self.unschedulable_subjects.append(subject)
+                continue
+            scheduled = sum(all_sub_vars)
+            shortage = self.model.NewIntVar(
+                0, min(max_shortage, target_hours), f"shortage_s{subject.id}"
+            )
+            self.shortage_vars.append(shortage)
+            if subject.requires_lab:
+                self.model.Add(scheduled + shortage == target_hours)
+            else:
+                extra_capacity = (
+                    self._credit_extra_capacity(subject)
+                    if self.policy.fill_free_periods
+                    else 0
+                )
+                self.model.Add(scheduled + shortage >= target_hours)
+                self.model.Add(scheduled <= target_hours + extra_capacity)
         logger.debug("Added Subject Requirement constraints")
 
         # 1.5. Prevent Daily Monotony: Max 2 periods per day for theory subjects
@@ -1098,7 +1320,9 @@ class TimetableScheduler:
                                                 class_name, class_obj
                                             ):
                                                 specific_slots_count += 1
-                        limit = max(2, specific_slots_count)
+                        limit = max(
+                            self.policy.max_same_subject_per_day, specific_slots_count
+                        )
                         self.model.Add(sum(day_vars) <= limit)
 
         # 2. Class occupancy: prefer exactly one subject in every usable class slot.
@@ -1125,6 +1349,11 @@ class TimetableScheduler:
 
         # 3. RESOURCE CONFLICTS (Optimized)
         def is_allowed_shared_fixed_slot(e1, e2, day):
+            # Combined teaching must be explicitly approved (combined groups).
+            # Inferring it from matching names at a fixed slot is legacy
+            # behaviour available only through an explicit policy switch.
+            if not self.policy.infer_combined_from_fixed_slots:
+                return False
             if e1.get("period") != e2.get("period"):
                 return False
 
@@ -1172,6 +1401,8 @@ class TimetableScheduler:
         add_overlap_constraints(self.vars_by_room, "Room")
         logger.debug("Added Resource Conflict (Rooms) constraints")
 
+        self._add_faculty_workload_constraints()
+
         # Keep a lab block in one lab room once the block is placed.
         for sub in self.subjects:
             if not sub.requires_lab:
@@ -1199,7 +1430,7 @@ class TimetableScheduler:
 
         # 4. DEFAULT: Labs — all hours on ONE day, and consecutive within that day
         for sub in self.subjects:
-            if not sub.requires_lab:
+            if not sub.requires_lab or self._is_group_follower(sub):
                 continue
 
             # Soft PDF/given slots should guide lab placement, while the default
@@ -1661,6 +1892,79 @@ class TimetableScheduler:
             else:
                 self._constraint_error(f"Unsupported AI constraint type: '{c_type}'")
 
+    def _add_faculty_workload_constraints(self):
+        """Faculty workload is institution-wide and counted per teaching EVENT.
+
+        * weekly: events in this timetable + events already committed in other
+          timetables <= max_hours_per_week (hard, policy-controlled)
+        * daily: optional ``max_hours_per_day``
+        * consecutive: optional ``max_consecutive_periods`` — back-to-back
+          intervals (gap < 10 min) may not exceed the limit.
+        Combined lectures appear once in ``vars_by_faculty`` so they are never
+        double counted.
+        """
+        self.faculty_capacity_report = {}
+        for fid, day_map in self.vars_by_faculty.items():
+            fac = self.faculty_by_id.get(fid)
+            if not fac:
+                continue
+            all_vars = [e["var"] for entries in day_map.values() for e in entries]
+            if not all_vars:
+                continue
+            committed = self.calendar.faculty_committed_events(fid)
+            weekly_max = self._faculty_max_hours(fac)
+            remaining = max(0, weekly_max - committed)
+            self.faculty_capacity_report[fid] = {
+                "max": weekly_max,
+                "committed_elsewhere": committed,
+                "remaining": remaining,
+            }
+            self.faculty_vars_total[fid] = all_vars
+            if self.policy.enforce_faculty_weekly_limit:
+                self.model.Add(sum(all_vars) <= remaining)
+
+            daily_max = fac.max_hours_per_day
+            try:
+                daily_max = int(daily_max) if daily_max not in (None, "") else None
+            except (TypeError, ValueError):
+                daily_max = None
+            max_consec = fac.max_consecutive_periods
+            try:
+                max_consec = int(max_consec) if max_consec not in (None, "") else None
+            except (TypeError, ValueError):
+                max_consec = None
+
+            for day, entries in day_map.items():
+                if not entries:
+                    continue
+                day_name = self.working_days[day]
+                if daily_max is not None:
+                    already = self.calendar.faculty_committed_events(fid, day_name)
+                    self.model.Add(
+                        sum(e["var"] for e in entries) <= max(0, daily_max - already)
+                    )
+                if max_consec is not None and max_consec > 0:
+                    by_interval: Dict[Tuple[int, int], list] = {}
+                    for e in entries:
+                        by_interval.setdefault((e["start"], e["end"]), []).append(e["var"])
+                    intervals = sorted(by_interval)
+                    # Build maximal chains of back-to-back intervals.
+                    chains, chain = [], []
+                    for iv in intervals:
+                        if chain and (iv[0] - chain[-1][1] >= 10 or iv[0] < chain[-1][1]):
+                            chains.append(chain)
+                            chain = []
+                        chain.append(iv)
+                    if chain:
+                        chains.append(chain)
+                    for ch in chains:
+                        for i in range(0, len(ch) - max_consec):
+                            window = ch[i : i + max_consec + 1]
+                            self.model.Add(
+                                sum(v for iv in window for v in by_interval[iv])
+                                <= max_consec
+                            )
+
     def _add_distribution_objective(self):
         """
         Soft objective:
@@ -1778,6 +2082,7 @@ class TimetableScheduler:
                 self.model.Add(morning_spread == max_morning - min_morning)
                 morning_fairness_terms.append(morning_spread)
 
+        penalty_terms.extend(self.stability_terms)
         morning_penalty = sum(penalty_terms) if penalty_terms else 0
         if hasattr(self, "shortage_vars") and self.shortage_vars:
             morning_penalty += sum(v * 100000 for v in self.shortage_vars)
@@ -1810,6 +2115,78 @@ class TimetableScheduler:
             self.model.Minimize(morning_penalty)
             logger.debug("Added credit-fill and fair-morning objective")
 
+    def _apply_base_schedule(self):
+        """Minimal-disruption regeneration.
+
+        Sessions of a previous timetable are (a) hard-locked when flagged
+        ``is_locked`` or listed in ``locked_sessions`` and (b) otherwise
+        rewarded in the objective so unaffected sessions stay where they were.
+        Locks that are no longer possible (e.g. the faculty became
+        unavailable) are reported, not silently dropped.
+        """
+        self.locked_slots = set()
+        self.lock_conflicts = []
+        if not self.base_schedule and not self.locked_sessions:
+            return
+        day_index = {d.lower(): i for i, d in enumerate(self.working_days)}
+        by_subject_time: Dict[Tuple[str, int, int], Tuple[str, str, int]] = {}
+        for key, (start, _end) in self.slot_interval.items():
+            m = re.match(r"^s(.+)_d(\d+)_p(\d+)$", key)
+            if m:
+                by_subject_time[(m.group(1), int(m.group(2)), start)] = (
+                    key,
+                    m.group(1),
+                    int(m.group(3)),
+                )
+
+        explicit_locks = set()
+        for item in self.locked_sessions:
+            explicit_locks.add(
+                (
+                    self._id_str(item.get("subject_id")),
+                    str(item.get("day", "")).lower(),
+                    item.get("start_min"),
+                )
+            )
+
+        seen_vars = set()
+        for cls in (self.base_schedule or {}).values():
+            if not isinstance(cls, dict):
+                continue
+            for day, slots in (cls.get("timetable") or {}).items():
+                d_idx = day_index.get(str(day).lower())
+                for slot in slots or []:
+                    if not isinstance(slot, dict) or not slot.get("subject_id"):
+                        continue
+                    sid = self._id_str(slot.get("subject_id"))
+                    start = slot.get("start_min")
+                    locked = bool(slot.get("is_locked")) or (
+                        (sid, str(day).lower(), start) in explicit_locks
+                    )
+                    hit = (
+                        by_subject_time.get((sid, d_idx, start))
+                        if d_idx is not None and start is not None
+                        else None
+                    )
+                    if not hit:
+                        if locked:
+                            self.lock_conflicts.append(
+                                f"Locked session {slot.get('subject')} on {day} "
+                                f"{slot.get('time', '')} for {cls.get('class_name', '')} "
+                                f"can no longer be placed (resource unavailable or data changed)."
+                            )
+                        continue
+                    key, _, period = hit
+                    var = self.variables[key]
+                    if locked:
+                        self.model.Add(var == 1)
+                        self.locked_slots.add((sid, d_idx, period))
+                    elif id(var) not in seen_vars and self.policy.stability_weight:
+                        self.stability_terms.append(var * -self.policy.stability_weight)
+                    seen_vars.add(id(var))
+                    if self.base_schedule:
+                        self.model.AddHint(var, 1)
+
     def solve(self) -> Dict[str, Any]:
         logger.info(
             f"Step 4/5: Solving model (Time Limit: {self.time_limit_seconds}s)..."
@@ -1817,8 +2194,10 @@ class TimetableScheduler:
         self._add_distribution_objective()
         solver = cp_model.CpSolver()
         solver.parameters.max_time_in_seconds = self.time_limit_seconds
-        solver.parameters.num_search_workers = 8
-        solver.parameters.log_search_progress = True
+        solver.parameters.num_search_workers = self.num_search_workers
+        solver.parameters.log_search_progress = False
+        if self.random_seed is not None:
+            solver.parameters.random_seed = int(self.random_seed)
 
         start_time = time.time()
         status = solver.Solve(self.model)
@@ -1844,7 +2223,11 @@ class TimetableScheduler:
             "solve_time": solver.WallTime(),
         }
         if status in [cp_model.OPTIMAL, cp_model.FEASIBLE]:
+            self._solver_values = {
+                id(v): solver.Value(v) for v in getattr(self, "shortage_vars", [])
+            }
             result["schedule"] = self.extract_schedule(solver)
+            result["proven_optimal"] = status == cp_model.OPTIMAL
         return result
 
     def extract_schedule(self, solver: cp_model.CpSolver) -> Dict[str, Any]:
@@ -1899,6 +2282,8 @@ class TimetableScheduler:
                         "time": self._format_time_range(
                             timeline_slot["start"], timeline_slot["end"]
                         ),
+                        "start_min": timeline_slot["start"],
+                        "end_min": timeline_slot["end"],
                         "subject": None,
                     }
 
@@ -1909,18 +2294,25 @@ class TimetableScheduler:
                             and solver.Value(self.variables[key]) == 1
                         ):
                             faculty_name = "TBA"
+                            fac = None
                             if sub.faculty_id:
-                                fac = next(
-                                    (
-                                        f
-                                        for f in self.faculty
-                                        if self._id_str(f.id)
-                                        == self._id_str(sub.faculty_id)
-                                    ),
-                                    None,
+                                fac = self.faculty_by_id.get(
+                                    self._id_str(sub.faculty_id)
                                 )
                                 if fac:
                                     faculty_name = fac.name
+                            group = self.group_of_subject.get(self._id_str(sub.id))
+                            leader_id = group["leader"] if group else sub.id
+                            leader = self.subject_by_id.get(leader_id, sub)
+                            leader_cls = self.class_map.get(self._id_str(leader.class_id))
+                            leader_period = p_idx
+                            if group and leader_cls is not None:
+                                for lp, (ls, le) in enumerate(
+                                    self._get_class_period_intervals(leader_cls)
+                                ):
+                                    if (ls, le) == (timeline_slot["start"], timeline_slot["end"]):
+                                        leader_period = lp
+                                        break
 
                             assigned_room = None
                             for room in self._candidate_rooms_for_subject(sub):
@@ -1961,8 +2353,27 @@ class TimetableScheduler:
                                     ),
                                     "is_lab": sub.requires_lab,
                                     "is_custom": is_custom,
+                                    "subject_id": self._id_str(sub.id),
+                                    "faculty_id": self._id_str(sub.faculty_id) or None,
+                                    "session_id": f"{leader_id}:{day_idx}:{leader_period}",
+                                    "auto_assigned_faculty": self._id_str(sub.id)
+                                    in self.auto_assigned_ids,
                                 }
                             )
+                            if group:
+                                slot_info["combined_group_id"] = group["id"]
+                                slot_info["combined_group"] = group["name"]
+                                slot_info["combined_with"] = [
+                                    self._class_display_name(
+                                        self.class_map.get(
+                                            self._id_str(self.subject_by_id[m].class_id)
+                                        )
+                                    )
+                                    for m in group["members"]
+                                    if m != self._id_str(sub.id)
+                                ]
+                            if (sub.id, day_idx, p_idx) in getattr(self, "locked_slots", set()):
+                                slot_info["is_locked"] = True
                             break
                     day_schedule.append(slot_info)
                 class_schedule["timetable"][day_name] = day_schedule
@@ -2141,94 +2552,162 @@ class TimetableScheduler:
 
     def _auto_assign_faculty_to_unassigned_subjects(
         self,
-    ) -> Tuple[List[Tuple[_Obj, str]], List[_Obj]]:
+    ) -> Tuple[List[Tuple[_Obj, str, str]], List[_Obj]]:
+        """Assign qualified faculty to subjects without one.
+
+        Candidates are ONLY faculty who are authorised for the class's
+        department and qualified for the subject (declared qualification or a
+        verified admin mapping) — never "any faculty". The assignment is solved
+        jointly as a small CP-SAT model rather than greedily, so a scarce
+        multi-skilled faculty member is preserved for the subject only they
+        can teach (e.g. A teaches Maths+Statistics, B only Maths → B gets
+        Maths, A gets Statistics). Workload counts teaching events: a combined
+        group needs one faculty for one set of hours.
+
+        Returns: (assigned [(subject, faculty_name, faculty_id)], failed subjects)
         """
-        Greedy in-memory assignment of faculty to subjects that lack a `faculty_id`.
-        Respects faculty `max_hours_per_week` and basic availability estimation.
-        Returns: (auto_assigned list of (subject, faculty_name), failed_subjects list)
-        """
-        auto_assigned = []
-        failed = []
+        if not self.policy.auto_assign_faculty:
+            return [], [s for s in self.subjects if not s.faculty_id]
 
-        # Build faculty pools by department
-        fac_by_dept = {}
-        assigned_hours = {}
-        for f in self.faculty:
-            dep = getattr(f, "department_id", None)
-            fac_by_dept.setdefault(dep, []).append(f)
-            assigned_hours[self._id_str(f.id)] = 0
-
-        # Count already assigned hours for faculties
-        for s in self.subjects:
-            if s.faculty_id:
-                fid = self._id_str(s.faculty_id)
-                assigned_hours[fid] = assigned_hours.get(
-                    fid, 0
-                ) + self._effective_hours(s)
-
-        # Subjects that need faculty
-        unassigned = [s for s in self.subjects if not s.faculty_id]
-        # Sort by hours desc to assign heavy subjects first
-        unassigned.sort(key=lambda x: -(x.hours_per_week or 0))
-
-        for subj in unassigned:
-            # Prefer faculty from same department of the subject's class
-            class_obj = self.class_map.get(self._id_str(subj.class_id))
-            preferred_dept = None
-            if class_obj:
-                preferred_dept = getattr(class_obj, "department_id", None)
-
-            candidates = []
-            if preferred_dept in fac_by_dept:
-                candidates = fac_by_dept[preferred_dept][:]
-            else:
-                # fallback to any faculty
-                candidates = [f for f in self.faculty]
-
-            # Filter by capacity (max_hours)
-            viable = []
-            need = self._effective_hours(subj)
-            for f in candidates:
-                fid = self._id_str(f.id)
-                max_h = getattr(f, "max_hours_per_week", None) or 0
-                if assigned_hours.get(fid, 0) + need <= max_h:
-                    # Basic availability check: count potential slots across class timelines
-                    # Estimate available slots as total class slots minus faculty unavailability overlaps
-                    total_potential = 0
-                    # For subjects mapped to a class, calculate available period slots for that class
-                    if subj.class_id and subj.class_id in self.class_map:
-                        cls = self.class_map[self._id_str(subj.class_id)]
-                        intervals = self._get_class_period_intervals(cls)
-                        for day_idx, day_name in enumerate(self.working_days):
-                            for p_idx, (start, end) in enumerate(intervals):
-                                if not self._is_faculty_unavailable(
-                                    f, day_idx, day_name, p_idx, start, end
-                                ):
-                                    total_potential += 1
-                    else:
-                        # conservatively allow
-                        total_potential = need
-
-                    if total_potential >= need:
-                        viable.append((f, max_h - assigned_hours.get(fid, 0)))
-
-            if not viable:
-                failed.append(subj)
+        # Units to assign: a combined group (all members unassigned) is one unit.
+        units = []
+        seen = set()
+        for subj in self.subjects:
+            if subj.faculty_id or subj.id in seen:
                 continue
-
-            # pick candidate with largest remaining capacity
-            viable.sort(key=lambda x: -x[1])
-            chosen = viable[0][0]
-            # assign in-memory
-            subj._doc["faculty_id"] = (
-                ObjectId(chosen.id) if ObjectId.is_valid(chosen.id) else chosen.id
+            group = self.group_of_subject.get(self._id_str(subj.id))
+            members = (
+                [self.subject_by_id[m] for m in group["members"]] if group else [subj]
             )
-            assigned_hours[self._id_str(chosen.id)] = (
-                assigned_hours.get(self._id_str(chosen.id), 0) + need
-            )
-            auto_assigned.append((subj, chosen.name, self._id_str(chosen.id)))
+            for m in members:
+                seen.add(m.id)
+            units.append(members)
 
-        return auto_assigned, failed
+        # Remaining weekly capacity = max − explicit assignments − commitments.
+        used: Dict[str, int] = {}
+        counted_groups = set()
+        for s in self.subjects:
+            if not s.faculty_id:
+                continue
+            group = self.group_of_subject.get(self._id_str(s.id))
+            if group:
+                if group["id"] in counted_groups:
+                    continue
+                counted_groups.add(group["id"])
+            fid = self._id_str(s.faculty_id)
+            used[fid] = used.get(fid, 0) + self._effective_hours(s)
+        remaining = {}
+        for f in self.faculty:
+            fid = self._id_str(f.id)
+            remaining[fid] = max(
+                0,
+                self._faculty_max_hours(f)
+                - used.get(fid, 0)
+                - self.calendar.faculty_committed_events(fid),
+            )
+
+        model = cp_model.CpModel()
+        x = {}
+        unit_candidates = []
+        for u_idx, members in enumerate(units):
+            need = self._effective_hours(members[0])
+            cand_sets = []
+            for m in members:
+                cls = self.class_map.get(self._id_str(m.class_id))
+                cands = self.eligibility.eligible_candidates(
+                    m._doc, cls._doc if cls else None
+                )
+                cand_sets.append({self._id_str(c["faculty"]["_id"]): c for c in cands})
+            common = set(cand_sets[0]) if cand_sets else set()
+            for cs in cand_sets[1:]:
+                common &= set(cs)
+            viable = [fid for fid in sorted(common) if remaining.get(fid, 0) >= need]
+            unit_candidates.append((members, need, viable, cand_sets[0] if cand_sets else {}))
+            for fid in viable:
+                x[(u_idx, fid)] = model.NewBoolVar(f"a_{u_idx}_{fid}")
+            if viable:
+                model.Add(sum(x[(u_idx, fid)] for fid in viable) <= 1)
+
+        for f in self.faculty:
+            fid = self._id_str(f.id)
+            terms = [
+                x[(u, fid)] * unit_candidates[u][1]
+                for u in range(len(units))
+                if (u, fid) in x
+            ]
+            if terms:
+                model.Add(sum(terms) <= remaining.get(fid, 0))
+
+        # Objective: assign as many hours as possible; prefer home-department
+        # faculty, then lower existing load (balance).
+        obj = []
+        for (u_idx, fid), var in x.items():
+            members, need, _, cands = unit_candidates[u_idx]
+            cls = self.class_map.get(self._id_str(members[0].class_id))
+            fac = self.faculty_by_id.get(fid)
+            same_dept = bool(
+                fac and cls and self._id_str(fac.department_id) == self._id_str(cls.department_id)
+            )
+            obj.append(var * (need * 1000 + (50 if same_dept else 0) - used.get(fid, 0)))
+        assigned, failed = [], []
+        chosen: Dict[int, str] = {}
+        if x:
+            model.Maximize(sum(obj))
+            solver = cp_model.CpSolver()
+            solver.parameters.max_time_in_seconds = min(10, self.time_limit_seconds)
+            solver.parameters.num_search_workers = self.num_search_workers
+            status = solver.Solve(model)
+            if status in (cp_model.OPTIMAL, cp_model.FEASIBLE):
+                for (u_idx, fid), var in x.items():
+                    if solver.Value(var):
+                        chosen[u_idx] = fid
+
+        self.auto_assign_failures = []
+        left = dict(remaining)
+        for u_idx, fid in chosen.items():
+            left[fid] = left.get(fid, 0) - unit_candidates[u_idx][1]
+        for u_idx, (members, need, viable, cands) in enumerate(unit_candidates):
+            fid = chosen.get(u_idx)
+            if not fid:
+                failed.extend(members)
+                pool_left = sum(max(0, left.get(c, 0)) for c in cands)
+                if not cands:
+                    reason = (
+                        "no faculty is both qualified for this subject and authorised for "
+                        "this department"
+                    )
+                elif pool_left >= need:
+                    reason = (
+                        f"qualified faculty have {pool_left} periods left in total, but no single "
+                        f"member has the {need} weekly periods this class needs "
+                        "(a subject is taught by one faculty member; authorise a workload split "
+                        "or adjust limits)"
+                    )
+                else:
+                    reason = (
+                        f"every qualified faculty member lacks remaining weekly capacity "
+                        f"({pool_left} left, {need} needed)"
+                    )
+                self.auto_assign_failures.append(
+                    {
+                        "subject": members[0].name,
+                        "code": members[0].code,
+                        "classes": [
+                            self._class_display_name(self.class_map.get(self._id_str(m.class_id)))
+                            for m in members
+                        ],
+                        "qualified_candidates": len(cands),
+                        "reason": reason,
+                    }
+                )
+                continue
+            fac = self.faculty_by_id[fid]
+            for m in members:
+                m._doc["faculty_id"] = fid
+                m._doc["_auto_assigned"] = True
+                self.auto_assigned_ids.add(self._id_str(m.id))
+                assigned.append((m, fac.name, fid))
+        return assigned, failed
 
     def generate_schedule(
         self,
@@ -2237,6 +2716,8 @@ class TimetableScheduler:
         class_ids: Optional[List[str]] = None,
         faculty_ids: Optional[List[str]] = None,
     ) -> Dict[str, Any]:
+        from .feasibility import analyze_feasibility
+
         data_summary = self.load_data(department_ids, batch_ids, class_ids, faculty_ids)
         self._sync_periods_per_day_to_batch_timings()
         if not self.classes or not self.subjects:
@@ -2246,126 +2727,129 @@ class TimetableScheduler:
                 else "Found Classes, but NO Subjects are assigned to them.\nHint: Go to 'Mapping' and assign your Global Subjects to these Classes."
             )
             return {"status": "ERROR", "message": msg, "data_summary": data_summary}
-        # VALIDATION: Ensure every subject has a Class mapped; try to auto-assign Faculty where missing.
-        missing_mappings = []
-        for sub in self.subjects:
-            issues = []
-            if not sub.class_id:
-                issues.append("Missing Class")
-            if not sub.faculty_id:
-                issues.append("Missing Faculty")
-            if issues:
-                missing_mappings.append((sub, issues))
 
-        # If some subjects are missing faculty, attempt an in-memory auto-assignment.
-        if any("Missing Faculty" in issues for _, issues in missing_mappings):
+        def blocked(report):
+            return {
+                "status": "INFEASIBLE"
+                if report["status"] == "proven_infeasible"
+                else "ERROR",
+                "message": report["headline"],
+                "feasibility": report,
+                "data_summary": data_summary,
+                "schedule": None,
+                "solve_time": 0.0,
+                "constraint_warnings": self.constraint_warnings,
+                "auto_adjustments": self.auto_adjustments,
+            }
+
+        # Pre-generation feasibility analysis (never mutates requirements).
+        feasibility = analyze_feasibility(self)
+        if feasibility["status"] in {"invalid_input", "proven_infeasible"}:
+            return blocked(feasibility)
+
+        # Qualified automatic assignment for subjects without faculty.
+        if any(not s.faculty_id for s in self.subjects):
             auto_assigned, failed = self._auto_assign_faculty_to_unassigned_subjects()
             if auto_assigned:
                 logger.info(f"Auto-assigned faculty for {len(auto_assigned)} subjects")
-                # Update data_summary with info
                 data_summary["auto_assigned_subjects"] = [
                     f"{s.name} -> {f_name}" for s, f_name, _ in auto_assigned
                 ]
-                # Persist assignments to DB so mappings appear in UI
-                for subj, _, fac_id in auto_assigned:
-                    try:
-                        sid = (
-                            ObjectId(subj.id) if ObjectId.is_valid(subj.id) else subj.id
-                        )
-                        fid = ObjectId(fac_id) if ObjectId.is_valid(fac_id) else fac_id
-                        self.db["subjects"].update_one(
-                            {"_id": sid}, {"$set": {"faculty_id": fid}}
-                        )
-                    except Exception:
-                        logger.exception(
-                            f"Failed to persist auto-assignment for subject {subj.id}"
-                        )
-
+                if self.policy.persist_auto_assignments:
+                    for subj, _, fac_id in auto_assigned:
+                        try:
+                            sid = ObjectId(subj.id) if ObjectId.is_valid(subj.id) else subj.id
+                            self.db["subjects"].update_one(
+                                {"_id": sid}, {"$set": {"faculty_id": fac_id}}
+                            )
+                        except Exception:
+                            logger.exception(
+                                f"Failed to persist auto-assignment for subject {subj.id}"
+                            )
             if failed:
-                # Build clear error list for subjects still lacking mapping
-                missing_list = [f"{s.name} ({s.code}): Missing Faculty" for s in failed]
+                lines = [
+                    f"{f['subject']} ({f['code']}) for {', '.join(f['classes'])}: {f['reason']}."
+                    for f in self.auto_assign_failures
+                ] or [f"{s.name} ({s.code}): Missing Faculty" for s in failed]
                 msg = (
-                    "Could not auto-assign faculty for the following subjects. Please assign faculty manually before generating a timetable:\n"
-                    + "\n".join(missing_list)
+                    "Could not assign a qualified faculty member to the following subjects. "
+                    "Assign faculty, record faculty qualifications, or authorise "
+                    "cross-department teaching, then generate again:\n" + "\n".join(lines)
                 )
                 logger.warning(msg)
-                return {"status": "ERROR", "message": msg, "data_summary": data_summary}
+                return {
+                    "status": "ERROR",
+                    "message": msg,
+                    "data_summary": data_summary,
+                    "auto_assign_failures": self.auto_assign_failures,
+                }
 
-        # VALIDATION 2: Smart Overflow Auto-Correction (think like staff)
-        for class_obj in self.classes:
-            class_subjects = [
-                s
-                for s in self.subjects
-                if self._id_str(s.class_id) == self._id_str(class_obj.id)
-            ]
-            if not class_subjects:
-                continue
-            # Priority: labs first, then higher credits first
-            class_subjects_sorted = sorted(
-                class_subjects,
-                key=lambda s: (-(1 if s.requires_lab else 0), -(int(s.credits or 3))),
-            )
-            total_eff = sum(self._effective_hours(s) for s in class_subjects_sorted)
-            total_slots = self.num_days * len(
-                self._get_class_period_intervals(class_obj)
-            )
-
-            if total_eff > total_slots:
-                excess = total_eff - total_slots
-                logger.warning(
-                    f"Class '{class_obj.name}' overloaded by {excess} slots — auto-correcting..."
-                )
-                # Trim from lowest priority subjects first
-                for sub in reversed(class_subjects_sorted):
-                    if excess <= 0:
-                        break
-                    current = self._effective_hours(sub)
-                    minimum = max(1, current // 2)  # never reduce below half
-                    can_cut = current - minimum
-                    if can_cut > 0:
-                        cut = min(excess, can_cut)
-                        new_h = current - cut
-                        self._adjusted_hours[sub.id] = new_h
-                        self.auto_adjustments.append(
-                            f"'{class_obj.name}': '{sub.name}' hours reduced {current}→{new_h} "
-                            f"to fit {total_slots} available slots."
-                        )
-                        excess -= cut
-                if excess > 0:
-                    self.auto_adjustments.append(
-                        f"'{class_obj.name}': Still {excess} slot(s) over limit after auto-reduction. "
-                        f"Some periods may be unscheduled."
-                    )
-
-        # VALIDATION 3: Faculty Workload — warn, don't block
-        for fac in self.faculty:
-            fac_subjects = [
-                s
-                for s in self.subjects
-                if self._id_str(s.faculty_id) == self._id_str(fac.id)
-            ]
-            total_assigned = sum(self._effective_hours(s) for s in fac_subjects)
-            max_h = int(fac.max_hours_per_week or 40)
-            if total_assigned > max_h:
-                self.auto_adjustments.append(
-                    f"Faculty '{fac.name}': assigned {total_assigned} hrs exceeds max {max_h} hrs/week. "
-                    f"Schedule may be tight."
-                )
+            # Re-check per-faculty limits with the chosen assignments.
+            feasibility = analyze_feasibility(self)
+            if feasibility["status"] in {"invalid_input", "proven_infeasible"}:
+                return blocked(feasibility)
 
         self.create_variables()
         self.add_constraints()
-        # Constraints are now soft-fail — never block scheduling
+        self._apply_base_schedule()
+        if self.unschedulable_subjects and not self.policy.allow_partial_schedule:
+            names = ", ".join(
+                f"{s.name} ({self._class_display_name(self.class_map.get(self._id_str(s.class_id)))})"
+                for s in self.unschedulable_subjects
+            )
+            msg = (
+                "No usable time slot exists for: " + names + ". The assigned faculty is "
+                "unavailable or already committed in every period of these classes."
+            )
+            return {
+                "status": "INFEASIBLE",
+                "message": msg,
+                "feasibility": feasibility,
+                "data_summary": data_summary,
+                "schedule": None,
+                "solve_time": 0.0,
+                "blocked_by_commitments": self.blocked_by_commitments,
+                "constraint_warnings": self.constraint_warnings,
+                "auto_adjustments": self.auto_adjustments,
+            }
+
         result = self.solve()
         if result.get("schedule"):
             schedule_warnings = self._validate_custom_constraints_against_schedule(
                 result["schedule"]
             )
             self.constraint_warnings.extend(schedule_warnings)
+            shortage = sum(
+                getattr(self, "_solver_values", {}).get(id(v), 0) for v in self.shortage_vars
+            )
+            if shortage:
+                result["status"] = "PARTIAL"
+                result["missing_periods"] = shortage
+        elif result["status"] == "UNKNOWN":
+            result["message"] = (
+                f"The solver did not find a timetable within {self.time_limit_seconds}s. "
+                "Feasibility is unknown: the problem may be feasible but hard. Try a longer "
+                "time limit, fewer fixed slots, or generating fewer departments at once."
+            )
+        elif result["status"] == "INFEASIBLE":
+            result["message"] = (
+                "The constraints cannot all be satisfied together. "
+                + (
+                    "Existing commitments block: " + "; ".join(self.blocked_by_commitments[:5]) + ". "
+                    if self.blocked_by_commitments
+                    else ""
+                )
+                + "Review the feasibility report for scarce resources."
+            )
         result["data_summary"] = data_summary
+        result["feasibility"] = feasibility
         result["effective_periods_per_day"] = self.periods_per_day
         result["auto_adjustments"] = self.auto_adjustments
-        result["constraint_warnings"] = self.constraint_warnings
-        # Compute suggested alternates for any faculty absence constraints
+        result["constraint_warnings"] = self.constraint_warnings + self.combined_group_errors
+        result["blocked_by_commitments"] = self.blocked_by_commitments
+        result["lock_conflicts"] = getattr(self, "lock_conflicts", [])
+        result["commitment_sources"] = self.calendar.source_timetables
+        result["policy"] = self.policy.to_dict()
         try:
             result["substitutes"] = self._compute_alternates_for_absent_faculty()
         except Exception:
@@ -2388,8 +2872,18 @@ class TimetableScheduler:
             subject_obj, day_idx, day_name, excluded_faculty_id
         ):
             candidates = []
+            cls_for_subject = self.class_map.get(self._id_str(subject_obj.class_id))
+            eligible_ids = {
+                self._id_str(c["faculty"]["_id"])
+                for c in self.eligibility.eligible_candidates(
+                    subject_obj._doc, cls_for_subject._doc if cls_for_subject else None
+                )
+            } if self.eligibility else set()
             for f in self.faculty:
                 if self._id_str(f.id) == self._id_str(excluded_faculty_id):
+                    continue
+                # Only qualified, authorised faculty may be suggested.
+                if self._id_str(f.id) not in eligible_ids:
                     continue
                 # Check if faculty has at least one available slot for the class timeline
                 cls = self.class_map.get(self._id_str(subject_obj.class_id))
