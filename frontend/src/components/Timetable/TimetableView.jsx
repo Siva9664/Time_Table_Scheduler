@@ -274,20 +274,33 @@ export default function TimetableView() {
   // --- DATA PIVOTING HELPERS ---
 
   const getFacultySchedule = (scheduleData) => {
+    // Group by faculty identity (id), not display name: two people called
+    // "Dr. Rao" must never be merged. A combined lecture appears once, listing
+    // every participating class.
     const facultyMap = {};
     if (!scheduleData) return {};
-
+    const idsByName = {};
+    Object.values(scheduleData).forEach(classData => {
+      Object.values(classData.timetable).forEach(periods => periods.forEach(slot => {
+        if (slot.faculty && slot.faculty !== 'TBA') {
+          idsByName[slot.faculty] = idsByName[slot.faculty] || new Set();
+          idsByName[slot.faculty].add(slot.faculty_id || slot.faculty);
+        }
+      }));
+    });
     Object.values(scheduleData).forEach(classData => {
       Object.entries(classData.timetable).forEach(([day, periods]) => {
         periods.forEach(slot => {
-          if (slot.faculty && slot.faculty !== 'TBA') {
-            if (!facultyMap[slot.faculty]) facultyMap[slot.faculty] = {};
-            if (!facultyMap[slot.faculty][day]) facultyMap[slot.faculty][day] = [];
-
-            facultyMap[slot.faculty][day].push({
-              ...slot,
-              class_name: classData.class_name
-            });
+          if (!slot.faculty || slot.faculty === 'TBA') return;
+          const key = slot.faculty_id || slot.faculty;
+          const label = idsByName[slot.faculty]?.size > 1 ? `${slot.faculty} (#${String(key).slice(-4)})` : slot.faculty;
+          if (!facultyMap[label]) facultyMap[label] = {};
+          if (!facultyMap[label][day]) facultyMap[label][day] = [];
+          const existing = slot.session_id && facultyMap[label][day].find(x => x.session_id === slot.session_id);
+          if (existing) {
+            existing.class_name = `${existing.class_name}, ${classData.class_name}`;
+          } else {
+            facultyMap[label][day].push({ ...slot, class_name: classData.class_name });
           }
         });
       });

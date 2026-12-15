@@ -1,8 +1,10 @@
-import React, { useRef, useState } from 'react';
+import React, { useEffect, useRef, useState } from 'react';
 import { useForm } from 'react-hook-form';
-import { FileText, Loader2, Upload, X } from 'lucide-react';
-import { timetableAPI, errorMessage } from '../../services/api';
+import { Link } from 'react-router-dom';
+import { FileText, Loader2, SearchCheck, Send, Upload, X } from 'lucide-react';
+import { departmentAPI, timetableAPI, errorMessage, errorDetail } from '../../services/api';
 import { useToast } from '../../context/ToastContext';
+import { FeasibilityReport, QualityCard, StatusBadge, ValidationPanel } from '../Scheduling/SchedulingPanels';
 
 // ── Small helper components ────────────────────────────────────────────────────
 
@@ -86,8 +88,79 @@ export default function TimetableGenerator() {
   const [constraintFiles, setConstraintFiles] = useState([]);
   const [fileConstraintReport, setFileConstraintReport] = useState(null);
   const fileInputRef = useRef(null);
-  const { register, handleSubmit, getValues, setValue } = useForm();
+  const { register, handleSubmit, getValues, setValue } = useForm({
+    defaultValues: { commitment_source: 'published', time_limit_seconds: 60 },
+  });
   const { showToast } = useToast();
+  const [departments, setDepartments] = useState([]);
+  const [selectedDepts, setSelectedDepts] = useState([]);
+  const [feasibility, setFeasibility] = useState(null);
+  const [failure, setFailure] = useState(null);
+  const [checking, setChecking] = useState(false);
+  const [publishing, setPublishing] = useState(false);
+
+  useEffect(() => {
+    departmentAPI.getAll().then((r) => setDepartments(r.data || [])).catch(() => setDepartments([]));
+  }, []);
+
+  const toggleDept = (id) => setSelectedDepts((cur) => (cur.includes(id) ? cur.filter((d) => d !== id) : [...cur, id]));
+
+  const buildPayload = (data) => ({
+    name: data.name,
+    academic_year: data.academic_year,
+    semester: parseInt(data.semester, 10),
+    department_ids: selectedDepts.length ? selectedDepts : null,
+    working_days: ['Monday', 'Tuesday', 'Wednesday', 'Thursday', 'Friday', ...(data.saturday ? ['Saturday'] : [])],
+    periods_per_day: 9,
+    start_time: '09:00',
+    end_time: '16:00',
+    period_duration_mins: 60,
+    break_duration_mins: 15,
+    lunch_duration_mins: 60,
+    break2_duration_mins: 15,
+    constraints_text: data.constraints_text || null,
+    time_limit_seconds: parseInt(data.time_limit_seconds, 10) || null,
+    use_global_commitments: true,
+    policy: {
+      fill_free_periods: !!data.fill_free_periods,
+      allow_partial_schedule: false,
+      commitment_source: data.commitment_source || 'published',
+    },
+  });
+
+  const checkFeasibility = async () => {
+    const data = getValues();
+    if (!data.academic_year || !data.semester) {
+      showToast('Enter the academic year and semester first.', 'error');
+      return;
+    }
+    setChecking(true);
+    setFailure(null);
+    try {
+      const res = await timetableAPI.feasibility(buildPayload({ name: data.name || 'check', ...data }));
+      setFeasibility(res.data);
+    } catch (error) {
+      showToast(errorMessage(error, 'Feasibility check failed'), 'error');
+    } finally {
+      setChecking(false);
+    }
+  };
+
+  const publishResult = async () => {
+    if (!result?.id) return;
+    setPublishing(true);
+    try {
+      await timetableAPI.publish(result.id);
+      setResult({ ...result, status: 'published' });
+      showToast('Timetable published. Its faculty and rooms are now reserved.', 'success');
+    } catch (error) {
+      const detail = errorDetail(error);
+      if (detail?.validation) setResult({ ...result, validation: detail.validation });
+      showToast(errorMessage(error, 'Publication failed'), 'error');
+    } finally {
+      setPublishing(false);
+    }
+  };
 
   const handleConstraintFileSelect = (event) => {
     const selected = Array.from(event.target.files || []);
@@ -147,24 +220,16 @@ export default function TimetableGenerator() {
   const onSubmit = async (data) => {
     setGenerating(true);
     setResult(null);
+    setFailure(null);
     try {
-      const response = await timetableAPI.generate({
-        name: data.name,
-        academic_year: data.academic_year,
-        semester: parseInt(data.semester),
-        working_days: ['Monday', 'Tuesday', 'Wednesday', 'Thursday', 'Friday'],
-        periods_per_day: 9,
-        start_time: '09:00',
-        end_time: '16:00',
-        period_duration_mins: 60,
-        break_duration_mins: 15,
-        lunch_duration_mins: 60,
-        break2_duration_mins: 15,
-        constraints_text: data.constraints_text || null,
-      });
+      const response = await timetableAPI.generate(buildPayload(data));
       setResult(response.data);
-      showToast('Timetable generated successfully!', 'success');
+      setFeasibility(response.data.feasibility || null);
+      showToast('Draft timetable generated and validated.', 'success');
     } catch (error) {
+      const detail = errorDetail(error);
+      setFailure(detail || { message: errorMessage(error, 'Failed to generate timetable') });
+      if (detail?.feasibility) setFeasibility(detail.feasibility);
       showToast(errorMessage(error, 'Failed to generate timetable'), 'error');
     } finally {
       setGenerating(false);
@@ -183,13 +248,15 @@ export default function TimetableGenerator() {
   const extractedRows = fileConstraintReport?.extracted_timetable || [];
   const documentAnalysis = fileConstraintReport?.document_analysis || {};
 
-  const hasDiagnostics = corrections.length || parseWarnings.length || unrecognized.length || autoAdj.length || constrWarn.length || Object.keys(substitutes).length > 0;
+  const hasDiagnostics = (cu.auto_assigned_subjects || []).length || corrections.length || parseWarnings.length || unrecognized.length || autoAdj.length || constrWarn.length || Object.keys(substitutes).length > 0;
 
   return (
     <div className="max-w-3xl mx-auto py-8 px-4">
       <h1 className="text-3xl font-bold mb-2 text-gray-900">Generate Timetable</h1>
       <p className="text-gray-500 mb-8 text-sm">
-        The AI engine will auto-correct common errors and build an optimised schedule.
+        Generation respects every published timetable in the same term, so shared faculty and rooms
+        are never double-booked across departments. Results are saved as a draft and independently
+        validated before you publish them.
       </p>
 
       {/* ── Form ─────────────────────────────────────────────────────────── */}
@@ -211,6 +278,59 @@ export default function TimetableGenerator() {
               <input {...register('semester', { required: true })} type="number" min="1" max="12" className="input w-full" placeholder="1" />
             </div>
           </div>
+
+          {/* Scope */}
+          <fieldset className="border-t pt-5">
+            <legend className="text-base font-semibold text-gray-800">Scope</legend>
+            <p className="text-xs text-gray-500 mb-2">
+              Leave all unselected to schedule every department. Faculty shared with departments outside
+              the scope stay blocked wherever their published timetables already use them.
+            </p>
+            <div className="flex flex-wrap gap-2" role="group" aria-label="Departments">
+              {departments.length === 0 && <span className="text-xs text-gray-400">No departments yet.</span>}
+              {departments.map((d) => (
+                <button
+                  type="button"
+                  key={d.id}
+                  aria-pressed={selectedDepts.includes(d.id)}
+                  onClick={() => toggleDept(d.id)}
+                  className={`rounded-full border px-3 py-1 text-sm transition-colors ${selectedDepts.includes(d.id) ? 'border-indigo-600 bg-indigo-600 text-white' : 'border-gray-300 bg-white text-gray-700 hover:border-indigo-400'}`}
+                >
+                  {d.code || d.name}
+                </button>
+              ))}
+            </div>
+          </fieldset>
+
+          {/* Policy */}
+          <fieldset className="border-t pt-5">
+            <legend className="text-base font-semibold text-gray-800">Institution policy</legend>
+            <div className="mt-2 grid grid-cols-1 sm:grid-cols-2 gap-3 text-sm">
+              <label className="flex items-start gap-2">
+                <input type="checkbox" {...register('saturday')} className="mt-1" />
+                <span>Six-day week (include Saturday)</span>
+              </label>
+              <label className="flex items-start gap-2">
+                <input type="checkbox" {...register('fill_free_periods')} className="mt-1" />
+                <span>Fill free periods with extra theory lectures <span className="block text-xs text-gray-500">Uses extra faculty capacity; never exceeds workload limits.</span></span>
+              </label>
+              <label className="flex flex-col gap-1">
+                <span>Existing timetables that block resources</span>
+                <select {...register('commitment_source')} className="input">
+                  <option value="published">Published timetables only (recommended)</option>
+                  <option value="published_and_drafts">Published + latest drafts</option>
+                </select>
+              </label>
+              <label className="flex flex-col gap-1">
+                <span>Solver time limit (seconds)</span>
+                <input type="number" min="5" max="600" {...register('time_limit_seconds')} className="input" />
+              </label>
+            </div>
+            <p className="mt-2 text-xs text-gray-500">
+              Mandatory rules are never relaxed: required contact hours, faculty workload limits,
+              qualifications and room capacity are always enforced.
+            </p>
+          </fieldset>
 
           {/* AI Constraints */}
           <div className="border-t pt-5">
@@ -364,19 +484,72 @@ export default function TimetableGenerator() {
               </>
             ) : '✨ Generate Timetable'}
           </button>
+          <button
+            type="button"
+            onClick={checkFeasibility}
+            disabled={checking || generating}
+            className="btn btn-secondary w-full py-2.5 text-sm font-semibold flex items-center justify-center gap-2 disabled:opacity-60"
+          >
+            {checking ? <Loader2 size={16} className="animate-spin" /> : <SearchCheck size={16} />}
+            Check feasibility first (no solving)
+          </button>
         </form>
       </div>
+
+      {/* ── Failure explanation ───────────────────────────────────────────── */}
+      {failure && (
+        <div role="alert" className="mb-4 rounded-2xl border-2 border-red-300 bg-red-50 p-4">
+          <h2 className="font-semibold text-red-800">No timetable was saved</h2>
+          <p className="mt-1 whitespace-pre-line text-sm text-red-700">{failure.message}</p>
+          {failure.blocked_by_commitments?.length > 0 && (
+            <div className="mt-2 text-xs text-red-700">
+              <div className="font-semibold">Blocked by existing published commitments:</div>
+              <ul className="list-disc pl-5">
+                {failure.blocked_by_commitments.slice(0, 8).map((b) => <li key={b}>{b}</li>)}
+              </ul>
+            </div>
+          )}
+          {failure.auto_assign_failures?.length > 0 && (
+            <ul className="mt-2 list-disc pl-5 text-xs text-red-700">
+              {failure.auto_assign_failures.map((f, i) => (
+                <li key={i}><b>{f.subject}</b> ({f.classes?.join(', ')}): {f.reason}</li>
+              ))}
+            </ul>
+          )}
+        </div>
+      )}
+
+      {feasibility && !result && <div className="mb-6"><FeasibilityReport report={feasibility} /></div>}
 
       {/* ── Success result ────────────────────────────────────────────────── */}
       {result && (
         <div className="space-y-4">
           {/* Status card */}
           <div className="bg-green-50 border-2 border-green-400 rounded-2xl p-5">
-            <div className="flex items-center gap-3 mb-3">
-              <div className="w-10 h-10 bg-green-500 rounded-full flex items-center justify-center text-white text-lg">✓</div>
-              <div>
-                <h2 className="text-lg font-bold text-green-800">Timetable Generated!</h2>
-                <p className="text-sm text-green-600">ID: {result.id}</p>
+            <div className="flex flex-wrap items-center gap-3 mb-3">
+              <div className="w-10 h-10 bg-green-500 rounded-full flex items-center justify-center text-white text-lg" aria-hidden="true">✓</div>
+              <div className="min-w-0 flex-1">
+                <h2 className="text-lg font-bold text-green-800 flex items-center gap-2">
+                  {result.name} <StatusBadge status={result.status} />
+                </h2>
+                <p className="text-sm text-green-700">
+                  Version {result.version || 1}
+                  {result.constraints_used?.proven_optimal ? ' · proven optimal for the configured objective' : ' · feasible (optimality not proven)'}
+                </p>
+              </div>
+              <div className="flex gap-2">
+                <Link to="/view" className="btn btn-secondary text-sm">Open in Timetables</Link>
+                {result.status !== 'published' && (
+                  <button
+                    type="button"
+                    onClick={publishResult}
+                    disabled={publishing || result.validation?.valid === false}
+                    className="btn btn-primary text-sm flex items-center gap-1.5 disabled:opacity-60"
+                    title={result.validation?.valid === false ? 'Fix blocking violations before publishing' : 'Publish and reserve faculty/rooms'}
+                  >
+                    {publishing ? <Loader2 size={14} className="animate-spin" /> : <Send size={14} />} Publish
+                  </button>
+                )}
               </div>
             </div>
             <div className="grid grid-cols-2 sm:grid-cols-4 gap-3 text-center">
@@ -394,6 +567,12 @@ export default function TimetableGenerator() {
             </div>
           </div>
 
+          <div className="grid gap-4 md:grid-cols-2">
+            <ValidationPanel validation={result.validation} />
+            <QualityCard quality={result.quality} />
+          </div>
+          {result.feasibility && <FeasibilityReport report={result.feasibility} compact />}
+
           {/* Diagnostics */}
           {hasDiagnostics && (
             <div className="bg-white border border-gray-200 rounded-2xl p-5 space-y-3">
@@ -410,7 +589,13 @@ export default function TimetableGenerator() {
                 icon="✏️"
               />
               <DiagnosticPanel
-                title="Workload Auto-adjustments"
+                title="Faculty assigned automatically (qualified candidates only)"
+                items={cu.auto_assigned_subjects || []}
+                color="blue"
+                icon="🧑‍🏫"
+              />
+              <DiagnosticPanel
+                title="Hour adjustments for fixed slots"
                 items={autoAdj}
                 color="blue"
                 icon="⚖️"
