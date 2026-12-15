@@ -1080,7 +1080,11 @@ def _import_mappings(
 
         class_id = str(cls["_id"])
         faculty_id = str(fac["_id"]) if fac else None
-        if room:
+        # A mapping's room becomes the class's home room only when it is a
+        # teaching room. Lab rooms are chosen per session by the scheduler; a lab
+        # listed on a practical subject's mapping must not replace the class's
+        # lecture hall (the last mapping row would otherwise win).
+        if room and (room.get("room_type") or "lecture").lower() != "lab":
             db["classes"].update_one(
                 {"_id": cls["_id"]},
                 {"$set": {"room_id": str(room["_id"]), "updated_at": _utcnow()}},

@@ -1,3 +1,4 @@
+import csv
 import sys
 import unittest
 from pathlib import Path
@@ -101,35 +102,41 @@ class CsvImportTests(unittest.TestCase):
             name: len(collection.docs)
             for name, collection in self.db.collections.items()
         }
-        self.assertEqual(collection_counts["departments"], 5)
-        self.assertEqual(collection_counts["batches"], 2)
-        self.assertEqual(collection_counts["rooms"], 4)
-        self.assertEqual(collection_counts["classes"], 3)
-        self.assertEqual(collection_counts["faculty"], 3)
-        self.assertEqual(collection_counts["subjects"], 6)
+        def template_rows(import_type):
+            with open(self.template_dir / f"{import_type}_template.csv", newline="") as fh:
+                return list(csv.DictReader(fh))
 
-        batch_a = self.db["batches"].find_one({"name": "Batch A"})
-        self.assertEqual(batch_a["break_times"], [{"start": "11:00", "end": "11:15"}])
-        self.assertEqual(batch_a["lunch_break"], {"start": "13:00", "end": "14:00"})
+        # Every template row becomes exactly one document. Mappings add one
+        # class-specific subject offering per (subject, class, section) on top
+        # of the core subject rows.
+        for import_type in IMPORT_ORDER:
+            if import_type in ("mappings", "subjects"):
+                continue
+            expected = len(template_rows(import_type))
+            self.assertGreater(expected, 0, import_type)
+            self.assertEqual(collection_counts[import_type], expected, import_type)
+        offerings = {
+            (r["subject_code"], r["class_name"], r.get("class_section", ""))
+            for r in template_rows("mappings")
+        }
+        self.assertEqual(
+            collection_counts["subjects"], len(template_rows("subjects")) + len(offerings)
+        )
 
-        class_a = self.db["classes"].find_one(
-            {"name": "B.Tech 1st Year", "section": "A"}
-        )
-        class_b = self.db["classes"].find_one(
-            {"name": "B.Tech 1st Year", "section": "B"}
-        )
-        class_it = self.db["classes"].find_one(
-            {"name": "B.Tech 3rd Year", "section": "A"}
-        )
-        self.assertEqual(
-            class_a["room_id"], self.db["rooms"].find_one({"code": "R101"})["_id"]
-        )
-        self.assertEqual(
-            class_b["room_id"], self.db["rooms"].find_one({"code": "R102"})["_id"]
-        )
-        self.assertEqual(
-            class_it["room_id"], self.db["rooms"].find_one({"code": "R301"})["_id"]
-        )
+        morning = self.db["batches"].find_one({"name": "Morning Batch 2024-28"})
+        self.assertEqual(morning["break_times"], [{"start": "11:00", "end": "11:15"}])
+        self.assertEqual(morning["lunch_break"], {"start": "13:00", "end": "14:00"})
+
+        for section, room_code in (("A", "R101"), ("B", "R102")):
+            cls = self.db["classes"].find_one({"name": "B.Tech CSE Year 1", "section": section})
+            self.assertEqual(cls["room_id"], self.db["rooms"].find_one({"code": room_code})["_id"])
+        cls = self.db["classes"].find_one({"name": "B.Tech CSE Year 3", "section": "A"})
+        self.assertEqual(cls["room_id"], self.db["rooms"].find_one({"code": "R103"})["_id"])
+
+        # Lab rooms on practical-subject mappings never replace a class's home room.
+        for cls in self.db["classes"].docs:
+            room = next(r for r in self.db["rooms"].docs if r["_id"] == cls["room_id"])
+            self.assertNotEqual(room["room_type"], "lab", cls["name"] + " " + cls["section"])
 
         for import_type in IMPORT_ORDER:
             result = self.import_template(import_type)

@@ -1,4 +1,61 @@
 name,code,hours_per_week,requires_lab,department_codes,batch_name
-Data Structures,CS201,4,false,CS;IT,Batch A
-Digital Systems,EC201,4,true,ECE,Batch A
-Fluid Mechanics,ME301,3,false,ME,Batch B
+Data Structures and Algorithms,CSE201,4,false,CSE,Morning Batch 2024-28
+Object Oriented Programming,CSE202,4,true,CSE,Morning Batch 2024-28
+Database Management Systems,CSE301,4,true,CSE,Afternoon Batch 2023-27
+Operating Systems,CSE302,3,false,CSE,Afternoon Batch 2023-27
+Computer Networks,CSE303,4,true,CSE,Afternoon Batch 2023-27
+Software Engineering,CSE304,3,false,CSE,Afternoon Batch 2023-27
+Design and Analysis of Algorithms,CSE401,4,false,CSE,Afternoon Batch 2023-27
+Web Technologies,CSE402,3,true,CSE,Afternoon Batch 2023-27
+Compiler Design,CSE403,3,false,CSE,Afternoon Batch 2023-27
+Project Phase I,CSE491,2,false,CSE,Afternoon Batch 2023-27
+Introduction to AI,AIML201,4,false,AIML,Morning Batch 2024-28
+Machine Learning Fundamentals,AIML202,4,true,AIML,Morning Batch 2024-28
+Deep Learning,AIML301,4,true,AIML,Afternoon Batch 2023-27
+Natural Language Processing,AIML302,3,false,AIML,Afternoon Batch 2023-27
+Computer Vision,AIML303,4,true,AIML,Afternoon Batch 2023-27
+Reinforcement Learning,AIML304,3,false,AIML,Afternoon Batch 2023-27
+Generative AI,AIML401,4,true,AIML,Afternoon Batch 2023-27
+AI Ethics and Governance,AIML402,2,false,AIML,Afternoon Batch 2023-27
+ML Ops,AIML403,3,true,AIML,Afternoon Batch 2023-27
+Capstone Project,AIML491,2,false,AIML,Afternoon Batch 2023-27
+Digital Electronics,ECE201,4,true,ECE,Morning Batch 2024-28
+Analog Circuits,ECE202,4,true,ECE,Morning Batch 2024-28
+Signals and Systems,ECE301,4,false,ECE,Afternoon Batch 2023-27
+Microprocessors and Microcontrollers,ECE302,4,true,ECE,Afternoon Batch 2023-27
+Communication Systems,ECE303,3,false,ECE,Afternoon Batch 2023-27
+VLSI Design,ECE304,3,true,ECE,Afternoon Batch 2023-27
+Embedded Systems,ECE401,4,true,ECE,Afternoon Batch 2023-27
+Wireless Communication,ECE402,3,false,ECE,Afternoon Batch 2023-27
+IoT Systems,ECE403,3,true,ECE,Afternoon Batch 2023-27
+Mini Project,ECE491,2,false,ECE,Afternoon Batch 2023-27
+Programming in C,IT201,4,true,IT,Morning Batch 2024-28
+Data Structures,IT202,4,false,IT,Morning Batch 2024-28
+Web Programming,IT301,4,true,IT,Afternoon Batch 2023-27
+Information Security,IT302,3,false,IT,Afternoon Batch 2023-27
+Cloud Computing,IT303,3,true,IT,Afternoon Batch 2023-27
+Mobile Application Development,IT304,3,true,IT,Afternoon Batch 2023-27
+Big Data Analytics,IT401,4,true,IT,Afternoon Batch 2023-27
+DevOps Practices,IT402,3,true,IT,Afternoon Batch 2023-27
+Software Testing,IT403,3,false,IT,Afternoon Batch 2023-27
+Internship Project,IT491,2,false,IT,Afternoon Batch 2023-27
+Engineering Mechanics,MECH201,4,false,MECH,Morning Batch 2024-28
+Thermodynamics,MECH202,4,false,MECH,Morning Batch 2024-28
+Fluid Mechanics,MECH301,4,true,MECH,Afternoon Batch 2023-27
+Manufacturing Processes,MECH302,3,true,MECH,Afternoon Batch 2023-27
+Machine Design,MECH303,4,false,MECH,Afternoon Batch 2023-27
+Heat Transfer,MECH304,3,false,MECH,Afternoon Batch 2023-27
+CAD/CAM,MECH401,4,true,MECH,Afternoon Batch 2023-27
+Automobile Engineering,MECH402,3,false,MECH,Afternoon Batch 2023-27
+Robotics,MECH403,3,true,MECH,Afternoon Batch 2023-27
+Major Project,MECH491,2,false,MECH,Afternoon Batch 2023-27
+Circuit Theory,EEE201,4,true,EEE,Morning Batch 2024-28
+Electrical Machines,EEE202,4,true,EEE,Morning Batch 2024-28
+Power Systems,EEE301,4,false,EEE,Afternoon Batch 2023-27
+Control Systems,EEE302,3,false,EEE,Afternoon Batch 2023-27
+Power Electronics,EEE303,4,true,EEE,Afternoon Batch 2023-27
+Electrical Measurements,EEE304,3,true,EEE,Afternoon Batch 2023-27
+Renewable Energy Systems,EEE401,3,false,EEE,Afternoon Batch 2023-27
+Electric Drives,EEE402,3,true,EEE,Afternoon Batch 2023-27
+Smart Grid Technology,EEE403,3,false,EEE,Afternoon Batch 2023-27
+Project Work,EEE491,2,false,EEE,Afternoon Batch 2023-27

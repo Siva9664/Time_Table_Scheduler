@@ -1,4 +1,25 @@
 name,section,semester,student_count,department_code,batch_name,room_code
-B.Tech 1st Year,A,1,60,CS,Batch A,R101
-B.Tech 1st Year,B,1,58,CS,Batch A,R102
-B.Tech 3rd Year,A,5,55,IT,Batch B,R301
+B.Tech CSE Year 1,A,1,56,CSE,Morning Batch 2024-28,R101
+B.Tech CSE Year 1,B,1,59,CSE,Morning Batch 2024-28,R102
+B.Tech CSE Year 3,A,5,57,CSE,Afternoon Batch 2023-27,R103
+B.Tech CSE Year 3,B,5,60,CSE,Afternoon Batch 2023-27,R201
+B.Tech AIML Year 1,A,1,56,AIML,Morning Batch 2024-28,R102
+B.Tech AIML Year 1,B,1,59,AIML,Morning Batch 2024-28,R103
+B.Tech AIML Year 3,A,5,56,AIML,Afternoon Batch 2023-27,R201
+B.Tech AIML Year 3,B,5,59,AIML,Afternoon Batch 2023-27,R202
+B.Tech ECE Year 1,A,1,55,ECE,Morning Batch 2024-28,R202
+B.Tech ECE Year 1,B,1,58,ECE,Morning Batch 2024-28,R203
+B.Tech ECE Year 3,A,5,59,ECE,Afternoon Batch 2023-27,R301
+B.Tech ECE Year 3,B,5,62,ECE,Afternoon Batch 2023-27,R302
+B.Tech IT Year 1,A,1,57,IT,Morning Batch 2024-28,R101
+B.Tech IT Year 1,B,1,60,IT,Morning Batch 2024-28,R201
+B.Tech IT Year 3,A,5,56,IT,Afternoon Batch 2023-27,R202
+B.Tech IT Year 3,B,5,59,IT,Afternoon Batch 2023-27,R301
+B.Tech MECH Year 1,A,1,59,MECH,Morning Batch 2024-28,R301
+B.Tech MECH Year 1,B,1,62,MECH,Morning Batch 2024-28,R302
+B.Tech MECH Year 3,A,5,57,MECH,Afternoon Batch 2023-27,R203
+B.Tech MECH Year 3,B,5,60,MECH,Afternoon Batch 2023-27,R101
+B.Tech EEE Year 1,A,1,55,EEE,Morning Batch 2024-28,R302
+B.Tech EEE Year 1,B,1,58,EEE,Morning Batch 2024-28,R203
+B.Tech EEE Year 3,A,5,56,EEE,Afternoon Batch 2023-27,R102
+B.Tech EEE Year 3,B,5,59,EEE,Afternoon Batch 2023-27,R103

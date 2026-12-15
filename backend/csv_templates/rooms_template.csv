@@ -1,5 +1,19 @@
 name,code,room_type,capacity,department_code
-Room 101,R101,lecture,60,CS
-Room 102,R102,lecture,60,CS
-Room 301,R301,lecture,60,IT
-Computer Lab 1,LAB1,lab,40,CS
+Lecture Hall R101,R101,lecture,60,CSE
+Lecture Hall R102,R102,lecture,60,CSE
+Lecture Hall R103,R103,lecture,60,AIML
+Lecture Hall R201,R201,lecture,60,IT
+Lecture Hall R202,R202,lecture,60,IT
+Lecture Hall R203,R203,lecture,60,ECE
+Lecture Hall R301,R301,lecture,60,MECH
+Lecture Hall R302,R302,lecture,60,EEE
+Computer Lab 1,CLAB1,lab,40,CSE
+Computer Lab 2,CLAB2,lab,40,CSE
+AI Lab,AILAB1,lab,35,AIML
+Electronics Lab 1,ELAB1,lab,30,ECE
+Electronics Lab 2,ELAB2,lab,30,ECE
+Mechanical Workshop,MWLAB1,lab,40,MECH
+Electrical Machines Lab,EMLAB1,lab,30,EEE
+IT Lab,ITLAB1,lab,40,IT
+Seminar Hall A,SEM1,seminar,80,CSE
+Main Auditorium,AUD1,seminar,200,CSE
